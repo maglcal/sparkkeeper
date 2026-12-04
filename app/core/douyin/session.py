@@ -19,6 +19,11 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+try:  # POSIX（Linux 容器 / 飞牛）用真正的跨进程文件锁
+    import fcntl
+except ImportError:  # Windows 本机开发无 fcntl，退化为进程内锁
+    fcntl = None
+
 from core.douyin.display import ensure_display
 from utils.logging import get_logger
 
@@ -173,22 +178,68 @@ def _open_obscura_browser(
         _BROWSER_SLOTS.release()
 
 
+def _profile_lock_path(account_id: str) -> Path:
+    """跨进程文件锁的位置：profile 目录内（持久卷），cron 与 Web 两进程共用。"""
+    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in account_id)
+    p = Path(DEFAULT_PROFILE_ROOT) / safe
+    p.mkdir(parents=True, exist_ok=True)
+    return p / ".browser.lock"
+
+
 @contextmanager
 def account_lock(account_id: str, *, wait: float | None = None):
-    """按账号串行化浏览器使用。
+    """按账号串行化浏览器使用（跨进程）。
+
+    cron_runner 与 Web 是**两个进程**，进程内 threading.Lock 拦不住彼此，
+    曾导致同一个 profile 被两个 Chromium 同时打开（Opening in existing
+    browser session）。这里在 POSIX 上用 flock 加跨进程文件锁，两进程抢同一把锁。
 
     wait=None 用默认等待；wait=0 表示立刻尝试、拿不到就抛（供只读检查用，
     避免"扫码进行中"把状态接口一起拖住）。
     """
     with _LOCKS_GUARD:
-        lock = _LOCKS.setdefault(account_id, threading.Lock())
+        local_lock = _LOCKS.setdefault(account_id, threading.Lock())
     timeout = LOCK_WAIT_SECONDS if wait is None else wait
-    if not lock.acquire(timeout=timeout):
+
+    if fcntl is None:
+        # Windows 本机开发：无 fcntl，退化为进程内锁（行为与旧版一致）
+        if not local_lock.acquire(timeout=timeout):
+            raise RuntimeError(f"账号 {account_id} 的浏览器忙了 {timeout:.0f} 秒还没释放")
+        try:
+            yield
+        finally:
+            local_lock.release()
+        return
+
+    # 先过进程内锁，再过跨进程文件锁：双保险，同进程内也不浪费 flock 轮询。
+    if not local_lock.acquire(timeout=timeout):
         raise RuntimeError(f"账号 {account_id} 的浏览器忙了 {timeout:.0f} 秒还没释放")
     try:
-        yield
+        lock_path = _profile_lock_path(account_id)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(
+                            f"账号 {account_id} 的浏览器被另一进程占用超过 {timeout:.0f} 秒"
+                        )
+                    time.sleep(0.3)
+            try:
+                yield
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except Exception:  # noqa: BLE001
+                    log.warning("释放 profile 文件锁异常", exc_info=True)
+        finally:
+            os.close(fd)
     finally:
-        lock.release()
+        local_lock.release()
 
 
 def profile_dir(account_id: str) -> Path:
