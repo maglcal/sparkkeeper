@@ -2,11 +2,20 @@
 
 登录态保存在 profile 里（Cookie + localStorage），所以只要扫码一次，之后
 cron 每次起进程都能直接复用，不需要重复登录。
+
+引擎选择（SPARKFLOW_ENGINE，分支 obscura-engine 实验）：
+- chromium（默认）：Playwright 起 Chromium，容器里配 Xvfb 有头运行。
+- obscura：外接 Obscura headless 引擎（Rust + V8），通过 CDP 用
+  Playwright connect_over_cdp 驱动。纯无头引擎，没有"有头"模式；
+  抖音安全 SDK 是否放行取决于引擎的 stealth 反检测能力（实验验证点）。
 """
 from __future__ import annotations
 
 import os
+import socket
+import subprocess
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -44,6 +53,117 @@ LOCK_WAIT_SECONDS = 180
 BROWSER_CONCURRENCY = max(1, int(os.getenv("SPARKFLOW_BROWSER_CONCURRENCY", "1") or "1"))
 BROWSER_SLOT_WAIT_SECONDS = float(os.getenv("SPARKFLOW_BROWSER_WAIT_SECONDS", "600"))
 _BROWSER_SLOTS = threading.BoundedSemaphore(BROWSER_CONCURRENCY)
+
+# ---- Obscura 引擎（SPARKFLOW_ENGINE=obscura 时启用）----
+ENGINE = (os.getenv("SPARKFLOW_ENGINE", "chromium") or "chromium").strip().lower()
+OBSCURA_BIN = os.getenv("SPARKFLOW_OBSCURA_BIN", "obscura")
+OBSCURA_PORT = int(os.getenv("SPARKFLOW_OBSCURA_PORT", "9222"))
+OBSCURA_HOST = os.getenv("SPARKFLOW_OBSCURA_HOST", "127.0.0.1")
+# stealth 反检测构建才带 --stealth（官方 release 是分构建发布的）
+OBSCURA_STEALTH = os.getenv("SPARKFLOW_OBSCURA_STEALTH", "1") != "0"
+OBSCURA_SPAWN_WAIT_SECONDS = float(os.getenv("SPARKFLOW_OBSCURA_SPAWN_WAIT", "20"))
+
+
+def _cdp_port_open(host: str, port: int) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=1.0):
+            return True
+    except OSError:
+        return False
+
+
+def _ensure_obscura_serve(storage_dir: Path) -> subprocess.Popen | None:
+    """确保有一个 obscura serve 在跑，返回本次拉起的进程（复用时为 None）。
+
+    storage-dir 交给 Obscura 自己管持久化（cookie/storage），与 Chromium
+    profile 目录不是一回事——目录复用没问题，只是布局不同。
+    """
+    if _cdp_port_open(OBSCURA_HOST, OBSCURA_PORT):
+        return None  # 已有实例（比如 serve_all.sh 托管的），直接复用
+    cmd = [
+        OBSCURA_BIN, "serve",
+        "--port", str(OBSCURA_PORT),
+        "--storage-dir", str(storage_dir),
+    ]
+    if OBSCURA_STEALTH:
+        cmd.append("--stealth")
+    log.info("拉起 Obscura：%s", " ".join(cmd))
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.STDOUT,
+    )
+    deadline = time.monotonic() + OBSCURA_SPAWN_WAIT_SECONDS
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"Obscura serve 提前退出（code={proc.returncode}），检查 {OBSCURA_BIN} 是否可用")
+        if _cdp_port_open(OBSCURA_HOST, OBSCURA_PORT):
+            return proc
+        time.sleep(0.3)
+    proc.terminate()
+    raise RuntimeError(f"Obscura serve {OBSCURA_SPAWN_WAIT_SECONDS:.0f} 秒内未监听 CDP 端口 {OBSCURA_PORT}")
+
+
+@contextmanager
+def _open_obscura_browser(
+    account_id: str,
+    *,
+    timeout_ms: int,
+    wait: float | None,
+):
+    """Obscura 后端：connect_over_cdp 产出与 Chromium 路径等价的 ctx。
+
+    已知差异（均为 Obscura CDP 子集限制，实验观察项）：
+    - 视口/locale/时区等 context 选项依赖 Emulation 域，Obscura 未实现，会被忽略；
+    - 登录态存 Obscura 自己的 storage-dir，has_session_cookie_on_disk 的
+      Chromium Cookies SQLite 旁路读不到，会回退起浏览器确认（多一次开销）。
+    """
+    from playwright.sync_api import sync_playwright
+
+    path = profile_dir(account_id)
+    log.info("启动 Obscura 会话 profile=%s port=%d stealth=%s",
+             path, OBSCURA_PORT, OBSCURA_STEALTH)
+
+    if wait == 0:
+        if not _BROWSER_SLOTS.acquire(blocking=False):
+            raise RuntimeError("浏览器并发已满，只读检查跳过（wait=0）")
+    else:
+        if not _BROWSER_SLOTS.acquire(timeout=BROWSER_SLOT_WAIT_SECONDS):
+            raise RuntimeError(
+                f"等待浏览器空闲超过 {BROWSER_SLOT_WAIT_SECONDS:.0f} 秒"
+                f"（并发上限 {BROWSER_CONCURRENCY}）"
+            )
+
+    proc = None
+    try:
+        with account_lock(account_id, wait=wait), sync_playwright() as p:
+            proc = _ensure_obscura_serve(path)
+            endpoint = f"http://{OBSCURA_HOST}:{OBSCURA_PORT}"
+            browser = p.chromium.connect_over_cdp(endpoint)
+            # connect_over_cdp 附带默认 context；new_context 的选项会被忽略，
+            # 统一用默认 context，行为与 Chromium 路径的 persistent context 最接近。
+            ctx = browser.contexts[0] if browser.contexts else browser.new_context()
+            ctx.set_default_timeout(timeout_ms)
+            try:
+                yield ctx
+            finally:
+                try:
+                    ctx.close()
+                except Exception:  # noqa: BLE001
+                    log.warning("Obscura 会话关闭异常", exc_info=True)
+                try:
+                    # 只断 CDP 连接，不杀引擎进程（browser 不是我们 launch 的）
+                    browser.close()
+                except Exception:  # noqa: BLE001
+                    pass
+    finally:
+        if proc is not None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        _BROWSER_SLOTS.release()
 
 
 @contextmanager
@@ -161,7 +281,15 @@ def open_browser(
     headless 默认 False：抖音登录页有字节的安全 SDK 做环境检测
     （uc-secure-tool-detect / uc-secure-plugin-detect），无头模式下二维码不下发，
     页面只剩一个空框。容器里靠 Xvfb 提供虚拟显示，不要打开无头模式。
+
+    SPARKFLOW_ENGINE=obscura 时走 Obscura headless 引擎（见 _open_obscura_browser），
+    该模式下 headless 参数与显示层无意义（引擎本身无头，也不需要 Xvfb）。
     """
+    if ENGINE == "obscura":
+        with _open_obscura_browser(account_id, timeout_ms=timeout_ms, wait=wait) as ctx:
+            yield ctx
+        return
+
     from playwright.sync_api import sync_playwright
 
     if not headless:
