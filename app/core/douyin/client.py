@@ -362,15 +362,23 @@ def collect_all_conversations(page, *, max_scrolls: int = 15, rounds: int = 3) -
     return list(seen.values())
 
 
-def find_conversation(page, friend_name: str, *, max_scrolls: int = 10):
+def find_conversation(page, friend_name: str, *, max_scrolls: int = 15):
     """按昵称匹配会话项，返回 (locator, 实际昵称) 或 (None, 原因)。
 
     先精确匹配；精确匹配失败时，若整个列表里恰好只有一个昵称**包含**
     目标名的会话，也用它（手动添加好友常少写装饰符号，如「丶许诺」写成
     「许诺」）。包含匹配命中多个时宁可漏发也不发错人，把候选列出来。
+
+    会话列表是虚拟渲染：DOM 里始终只有首屏十几项，滚动时内容被替换。
+    必须像 collect_all_conversations 那样滚动 + 累积去重 + 稳定判定，
+    才能覆盖全量好友。2026-12-04 飞牛现场：火花抓取能拿到 18 项，
+    旧版查找只等 800ms / 10 轮就停，第 14 位的「丶许诺」被漏掉。
     """
     want = _norm(friend_name)
     fuzzy: list[tuple[object, str]] = []
+    seen: set[str] = set()
+    last_new = -1
+    stable = 0
     for attempt in range(max_scrolls):
         rows = page.locator(CONV_ITEM)
         count = rows.count()
@@ -384,19 +392,31 @@ def find_conversation(page, friend_name: str, *, max_scrolls: int = 10):
             name = _row_name(row)
             if not name:
                 continue
+            seen.add(name)
             if _norm(name) == want:
                 return row, name
             if want and want in _norm(name) and not _seen(fuzzy, name):
                 fuzzy.append((row, name))
 
-        log.info("第 %d 轮未找到「%s」（可见 %d 项）", attempt + 1, friend_name, count)
+        # 与 collect_all_conversations 相同的稳定判定：连续两轮无新增即到底
+        if len(seen) == last_new:
+            stable += 1
+            if stable >= 2:
+                break
+        else:
+            stable = 0
+            last_new = len(seen)
+        log.info(
+            "第 %d 轮未找到「%s」（可见 %d 项，累计 %d 项）",
+            attempt + 1, friend_name, count, len(seen),
+        )
         try:
             box = rows.first.bounding_box()
             if not box:
                 break
             page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
             page.mouse.wheel(0, 520)
-            page.wait_for_timeout(800)
+            page.wait_for_timeout(1000)
         except Exception:  # noqa: BLE001
             break
     if len(fuzzy) == 1:
