@@ -1,7 +1,7 @@
 services:
   sparkkeeper:
     # 飞牛不现场构建镜像，此处必须是已推送到公共仓库的真实引用
-    image: crpi-jrlxnpgdofwh5fht.cn-chengdu.personal.cr.aliyuncs.com/maglcal/sparkkeeper:v0.2.0-dev32
+    image: crpi-jrlxnpgdofwh5fht.cn-chengdu.personal.cr.aliyuncs.com/maglcal/sparkkeeper:v0.2.0-dev33
     container_name: sparkkeeper
     restart: unless-stopped
     # 4G 小主机保护：没有硬上限时浏览器峰值会拖死整个系统（现场已复现卡死）。

@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import os
+import re
 import threading
 import time
 import uuid
@@ -483,6 +484,121 @@ def test_notification(request: Request):
 def history(request: Request, day: str | None = None, limit: int = 50):
     _guard(request)
     return StateStore().history(day=day, limit=max(1, min(limit, 200)))
+
+
+# ---------------------------------------------------------------- 运行日志（前台可读）
+# 目标：普通用户在页面上就能看到"程序在干什么"，不用进容器翻日志。
+# 原始日志是给开发排障用的，信息过载且全是技术黑话；这里只挑几类用户关心的事件，
+# 翻成大白话。日志由 cron 与 Web 两个进程共用同一文件，直接读尾部即可，
+# 不需要跨进程队列。
+_LOG_RE = re.compile(
+    r"^(?P<ts>\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ (?P<level>[A-Z]+) \[(?P<name>[^\]]+)\] (?P<msg>.*)$"
+)
+# 只想让用户看到的事件。键是 logger 名，值是消息前缀匹配规则。
+_LOG_KEEP = (
+    ("cron", ("已到每天发送时间",)),
+    ("scheduler", ("调度完成", "dispatch.enabled=false")),
+    ("webui", ("设置已保存", "火花抓取完成")),
+    ("douyin.session", ("启动浏览器",)),
+    ("douyin.client", ("私信浮层状态", "打开会话", "已发送给", "已回车发送")),
+)
+
+
+def _humanize_log(name: str, msg: str) -> str | None:
+    """把技术日志翻成给用户看的一句话；不关心的返回 None。"""
+    keep = next((prefixes for n, prefixes in _LOG_KEEP if n == name or name.endswith("." + n)), None)
+    if keep is None or not any(msg.startswith(p) for p in keep):
+        return None
+
+    if msg.startswith("已到每天发送时间"):
+        return "⏰ 到点，检查今天要不要发"
+    if msg.startswith("调度完成"):
+        # 把 [{...}] 里的关键数字抠出来，避免整坨 dict 糊到用户脸上
+        try:
+            items = re.findall(
+                r"\{'account_id': '([^']*)'[^}]*?'skipped': (\d+), 'sent': (\d+), 'failed': (\d+), 'uncertain': (\d+)",
+                msg,
+            )
+            parts = []
+            for acc, skipped, sent, failed, uncertain in items:
+                bits = []
+                if int(sent):
+                    bits.append(f"发出 {sent} 条")
+                if int(failed):
+                    bits.append(f"失败 {failed} 条")
+                if int(uncertain):
+                    bits.append(f"待确认 {uncertain} 条")
+                if int(skipped):
+                    bits.append(f"跳过 {skipped} 个（今天已处理过）")
+                parts.append(f"{acc}：" + ("、".join(bits) if bits else "无事可做"))
+            if parts:
+                return "✅ " + "；".join(parts)
+        except Exception:  # noqa: BLE001
+            pass
+        return "✅ 本轮检查完成"
+    if msg.startswith("dispatch.enabled=false"):
+        return None  # 总闸关闭的跳过太吵，且不 actionable
+    if msg.startswith("设置已保存"):
+        return "⚙️ " + msg.replace("设置已保存 ", "设置已更新：").replace("每天发送时间=", "每天 ")
+    if msg.startswith("火花抓取完成"):
+        m = re.search(r"会话数=(\d+)", msg)
+        return f"🔄 火花状态已刷新，共 {m.group(1)} 个会话" if m else "🔄 火花状态已刷新"
+    if msg.startswith("启动浏览器"):
+        return None  # 启动浏览器是内部动作，用户不关心
+    if msg.startswith("私信浮层状态"):
+        m = re.search(r"会话列表可见（(\d+) 项）", msg)
+        return f"🔗 已登录，看到 {m.group(1)} 个会话" if m else "🔗 已登录抖音"
+    if msg.startswith("打开会话"):
+        return "💬 " + msg.replace("打开会话：", "正在给 ")
+    if msg.startswith("已回车发送"):
+        return None  # 中间态，等"已发送给"确认即可
+    if msg.startswith("已发送给"):
+        return "✅ " + msg
+    return None
+
+
+@app.get("/api/logs")
+def logs(request: Request, limit: int = 30):
+    """最近的运行日志（已翻成大白话、已过滤噪音）。limit 1~100。"""
+    _guard(request)
+    log_dir = os.getenv("SPARKFLOW_LOG_DIR", "").strip()
+    path = os.path.join(log_dir, "sparkflow.log") if log_dir else ""
+    if not path or not os.path.isfile(path):
+        return []
+    n = max(1, min(limit, 100))
+    try:
+        # 从尾部读，避免日志很大时全量加载。多读一些再过滤，确保能凑够 n 条。
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 512 * 1024))  # 最多回看 512KB
+            lines = f.readlines()
+    except OSError:
+        return []
+
+    out: list[dict] = []
+    for line in reversed(lines):
+        m = _LOG_RE.match(line.strip())
+        if not m:
+            continue
+        human = _humanize_log(m.group("name"), m.group("msg"))
+        if human is None:
+            continue
+        # 到点轮询/跳过是每分钟重复的刷屏事件。连续同文只留一条，
+        # 用 count 标出重复次数，避免把真正有用的发送记录挤出列表。
+        # out 是时间倒序（新→旧），所以跟 out[0] 比就是跟"更新的一条"比。
+        if out and out[0]["text"] == human:
+            out[0]["count"] = out[0].get("count", 1) + 1
+            continue
+        out.append({
+            "time": m.group("ts")[5:16],  # MM-DD HH:MM:SS，省掉年份
+            "level": m.group("level"),
+            "text": human,
+            "count": 1,
+        })
+        if len(out) >= n:
+            break
+    return out
 
 
 @app.post("/api/run")

@@ -603,8 +603,22 @@ async function loadHistory() {
   }
 }
 
+async function loadLogs() {
+  try {
+    const rows = await api('/api/logs?limit=20');
+    const box = $('#runLog');
+    box.innerHTML = rows
+      .map((r) => `<div class="log-row"><span class="log-time">${escapeHtml(r.time)}</span><span class="log-text ${r.level === 'ERROR' ? 'log-error' : ''}">${escapeHtml(r.text)}${r.count > 1 ? ` <span class="log-count">×${r.count}</span>` : ''}</span></div>`)
+      .join('') || '<div class="empty">暂无记录，程序正常运行时会陆续显示</div>';
+  } catch (e) {
+    $('#runLog').innerHTML = `<div class="empty">日志加载失败：${escapeHtml(e.message)}</div>`;
+  }
+}
+
 loadStatus().then(() => loadSettings());
 loadSchedulerStatus();
 loadNotifications();
 setInterval(loadSchedulerStatus, 30000);
 loadHistory();
+loadLogs();
+setInterval(loadLogs, 10000);

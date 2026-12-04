@@ -113,3 +113,15 @@ td.empty, .empty { color: var(--mut); }
 }
 .target-row .remove:hover { color: #ff7a7a; border-color: #ff7a7a; }
 input[type="checkbox"].streak-check { width: 15px; height: 15px; accent-color: var(--acc); cursor: pointer; }
+
+/* 运行日志：只读文本流，自动刷新 */
+.run-log {
+  max-height: 320px; overflow-y: auto; font-size: 13px; line-height: 1.5;
+  background: #17151d; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px;
+}
+.log-row { display: flex; gap: 10px; padding: 3px 0; border-bottom: 1px solid var(--line); }
+.log-row:last-child { border-bottom: 0; }
+.log-time { color: var(--mut); flex: 0 0 auto; font-variant-numeric: tabular-nums; }
+.log-text { color: var(--fg); min-width: 0; overflow-wrap: anywhere; }
+.log-error { color: #ff7a7a; }
+.log-count { color: var(--acc); font-size: 11px; margin-left: 4px; }
