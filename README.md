@@ -138,6 +138,8 @@ docker exec <容器> python /tmp/probe.py --out /out/probe --qr-wait 60
 
 ## 配置 Bark 通知
 
+> 0.2.0-8 起可直接在控制台的「通知设置」中配置 Bark / Webhook、订阅事件并发送测试通知。页面保存的凭据位于本机私有 `config.json`；环境变量仍优先。以下为环境变量方式的手工配置说明。
+
 1. 在 `.env` 填两项（不要写进 `config.json`）：
 
    ```ini

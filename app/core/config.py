@@ -32,8 +32,9 @@ def _migrate(data: dict[str, Any]) -> None:
     """把旧版"时间窗口"配置就地归一为"每天一个时间点 + 一天一条"。
 
     老配置用 dispatch.window.{startHour,intervalMinutes} 表达"在一段时间内每隔 N 分钟跑"，
-    续火花实际只需每天一条。这里取窗口起点 hour 作为 dailyTime，删掉 window，并把
-    maxAttemptsPerDay 固定为 1，保证老配置升级后行为一致、不重复发送。
+    续火花实际只需每天一条。这里取窗口起点 hour 作为 dailyTime，删掉 window。
+    "一天一条"由状态库对 sent / needs_verification 按天去重保证；maxAttemptsPerDay
+    只是失败后的重试上限，老配置里的 1 会在一次偶发失败后锁死当天，统一抬到 3。
     """
     dispatch = data.get("dispatch")
     if not isinstance(dispatch, dict):
@@ -45,7 +46,12 @@ def _migrate(data: dict[str, Any]) -> None:
             dispatch["dailyTime"] = f"{hour:02d}:00"
         else:
             dispatch["dailyTime"] = "09:00"
-    dispatch["maxAttemptsPerDay"] = 1
+    try:
+        attempts = int(dispatch.get("maxAttemptsPerDay", 0))
+    except (TypeError, ValueError):
+        attempts = 0
+    if attempts < 3:
+        dispatch["maxAttemptsPerDay"] = 3
     patrol = data.get("patrol")
     if isinstance(patrol, dict):
         patrol.pop("offsetMinutesBeforeWindow", None)

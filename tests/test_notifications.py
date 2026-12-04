@@ -82,5 +82,44 @@ class TestBark(unittest.TestCase):
             self.assertEqual(post.call_args.args[0], "https://example.com/hook")
 
 
+    def test_private_config_credentials_fallback(self):
+        cfg = {
+            "notifications": {
+                "enabled": True,
+                "events": ["task.completed"],
+                "channels": {
+                    "bark": {
+                        "enabled": True,
+                        "baseUrl": "https://api.day.app",
+                        "deviceKey": "private-key",
+                    },
+                    "webhook": {"enabled": True, "url": "https://example.com/hook"},
+                },
+            }
+        }
+        with patch.dict(os.environ, {}, clear=True), patch.object(N.httpx, "post") as post:
+            post.return_value = type("R", (), {"status_code": 200})()
+            self.assertTrue(N.notify(cfg, "task.completed", "done"))
+            self.assertEqual(post.call_count, 2)
+            bark_body = post.call_args_list[0].kwargs["json"]
+            self.assertEqual(bark_body["device_key"], "private-key")
+
+    def test_env_credentials_override_private_config(self):
+        cfg = {
+            "notifications": {
+                "enabled": True,
+                "events": ["task.failed"],
+                "channels": {
+                    "webhook": {"enabled": True, "url": "https://old.example.com/hook"}
+                },
+            }
+        }
+        env = {"SPARKFLOW_NOTIFY_WEBHOOK_URL": "https://new.example.com/hook"}
+        with patch.dict(os.environ, env), patch.object(N.httpx, "post") as post:
+            post.return_value = type("R", (), {"status_code": 200})()
+            self.assertTrue(N.notify(cfg, "task.failed", "x"))
+            self.assertEqual(post.call_args.args[0], "https://new.example.com/hook")
+
+
 if __name__ == "__main__":
     unittest.main()

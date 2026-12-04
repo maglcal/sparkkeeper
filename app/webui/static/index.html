@@ -14,12 +14,14 @@
 
   <main>
     <section id="status" class="card">加载中…</section>
+    <section id="schedulerStatus" class="card">正在检查定时器状态…</section>
 
     <section class="card">
       <h2>账号</h2>
       <div class="row">
         <select id="account"></select>
         <button id="newAccount" class="ghost">+ 新建账号</button>
+        <button id="delAccount" class="ghost">删除当前账号</button>
         <button id="login">扫码登录</button>
         <button id="streaks" class="ghost">刷新火花状态</button>
         <span id="hint" class="hint"></span>
@@ -83,6 +85,48 @@
         <thead><tr><th style="width:36px">选</th><th>好友 / 会话</th><th>连续天数</th><th>状态</th></tr></thead>
         <tbody><tr><td colspan="4" class="empty">点「刷新火花状态」读取</td></tr></tbody>
       </table>
+    </section>
+
+    <section class="card" id="notifyCard">
+      <h2>通知设置 <span class="sub">任务完成 / 失败 / 巡查异常推送到手机或 Webhook</span></h2>
+      <div class="setting-block">
+        <label class="switch-row">
+          <input type="checkbox" id="notifyEnabled" />
+          <span>启用通知</span>
+        </label>
+      </div>
+      <div class="setting-block">
+        <div class="block-title">Bark <span class="sub">iOS 推送，公共服务或自建服务端均可</span></div>
+        <div class="row">
+          <label><input type="checkbox" id="barkEnabled" /> 启用 Bark</label>
+          <label>服务地址 <input type="text" id="barkBaseUrl" placeholder="https://api.day.app" style="width:220px" /></label>
+          <label>设备 Key <input type="password" id="barkDeviceKey" placeholder="留空不修改" style="width:180px" /></label>
+          <label>分组 <input type="text" id="barkGroup" placeholder="sparkkeeper" style="width:120px" /></label>
+          <label>级别 <select id="barkLevel"><option value="active">active</option><option value="timeSensitive">timeSensitive</option><option value="passive">passive</option></select></label>
+        </div>
+      </div>
+      <div class="setting-block">
+        <div class="block-title">通用 Webhook <span class="sub">POST JSON：{"event":"...","text":"..."}</span></div>
+        <div class="row">
+          <label><input type="checkbox" id="webhookEnabled" /> 启用 Webhook</label>
+          <label>URL <input type="password" id="webhookUrl" placeholder="留空不修改" style="width:320px" /></label>
+        </div>
+      </div>
+      <div class="setting-block">
+        <div class="block-title">订阅事件</div>
+        <div class="row">
+          <label><input type="checkbox" class="notify-event" value="task.completed" /> 任务完成</label>
+          <label><input type="checkbox" class="notify-event" value="task.failed" /> 任务失败</label>
+          <label><input type="checkbox" class="notify-event" value="patrol.failed" /> 巡查异常</label>
+          <label><input type="checkbox" class="notify-event" value="daily.summary" /> 每日汇总（预留）</label>
+        </div>
+        <div class="row" style="margin-top:10px">
+          <button id="saveNotify">保存通知设置</button>
+          <button id="testNotify" class="ghost">发送测试通知</button>
+          <span id="notifyMsg" class="hint"></span>
+        </div>
+        <p class="note">通知凭据保存在本机私有配置中，不写进安装包；环境变量仍优先于页面配置。</p>
+      </div>
     </section>
 
     <section class="card">

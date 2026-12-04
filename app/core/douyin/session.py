@@ -29,7 +29,8 @@ log = get_logger("douyin.session")
 DEFAULT_PROFILE_ROOT = os.getenv("SPARKFLOW_PROFILE_ROOT", "/app/var/douyin")
 # 私信浮层是固定宽度布局（会话列表 + 对话区，合计约 760px），
 # 1440x900 纯属浪费：视口越大，Chromium 合成的图层位图越大。
-# 小内存主机（4G）上降到 1280x800，Xvfb 同步改小。
+# 实测再降到 1152x720 只省约 13MB，却可能让验证弹窗需要滚动，
+# 不值得——保持 1280x800，把省内存的功夫放在进程合并上。
 VIEWPORT = {"width": 1280, "height": 800}
 
 # 抓取火花 / 发消息只读文字，不需要图片。图片拦截在 client.block_resources
@@ -59,6 +60,10 @@ ENGINE = (os.getenv("SPARKFLOW_ENGINE", "chromium") or "chromium").strip().lower
 OBSCURA_BIN = os.getenv("SPARKFLOW_OBSCURA_BIN", "obscura")
 OBSCURA_PORT = int(os.getenv("SPARKFLOW_OBSCURA_PORT", "9222"))
 OBSCURA_HOST = os.getenv("SPARKFLOW_OBSCURA_HOST", "127.0.0.1")
+# Obscura 不读系统字体，渲染构建必须显式喂字体目录，否则页面全是豆腐块
+# （既是显示问题，也是「环境缺字体」这个显眼的异常信号）。
+# Windows: C:\\Windows\\Fonts；Linux 容器：把字体目录挂进来后指给本变量。
+OBSCURA_FONT_DIR = os.getenv("SPARKFLOW_OBSCURA_FONT_DIR", "")
 # stealth 反检测构建才带 --stealth（官方 release 是分构建发布的）
 OBSCURA_STEALTH = os.getenv("SPARKFLOW_OBSCURA_STEALTH", "1") != "0"
 OBSCURA_SPAWN_WAIT_SECONDS = float(os.getenv("SPARKFLOW_OBSCURA_SPAWN_WAIT", "20"))
@@ -87,6 +92,8 @@ def _ensure_obscura_serve(storage_dir: Path) -> subprocess.Popen | None:
     ]
     if OBSCURA_STEALTH:
         cmd.append("--stealth")
+    if OBSCURA_FONT_DIR:
+        cmd.extend(["--font-dir", OBSCURA_FONT_DIR])
     log.info("拉起 Obscura：%s", " ".join(cmd))
     proc = subprocess.Popen(
         cmd,
@@ -323,10 +330,18 @@ def open_browser(
                 timezone_id="Asia/Shanghai",
                 # 不覆盖 UA：用 chromium 自带版本更自然，写死旧版本号反而像伪装。
                 # 也不加任何隐藏自动化特征的开关——那属于规避检测，不做。
+                # 只去掉 --enable-automation：它让浏览器多起一个 WebUI 渲染进程
+                # 画"正受自动测试控制"提示条（实测 166MB），页面本身用不上。
+                # 这不是隐藏特征，CDP 与 navigator.webdriver 行为都不变。
+                ignore_default_args=["--enable-automation"],
                 args=[
                     "--no-sandbox",
                     "--disable-dev-shm-usage",  # 容器 /dev/shm 通常只有 64MB
-                    "--window-position=20,20",
+                    "--window-position=0,0",
+                    # 显式给窗口尺寸：不让 Chromium 按可用屏幕自行缩放到内容区
+                    # 变小（Xvfb 1280x800 时实测内容区被压成 1080x675，
+                    # 页面整体缩放后 Playwright 的点击坐标会偏移）。
+                    "--window-size=1400,960",
                     # ---- 小内存（4G）主机专项 ----
                     # 实测（2026-12-04）：只加 --disable-gpu 仍会留下 123MB 的 GPU 进程，
                     # 必须连软件光栅化一起关掉，Xvfb 下纯 CPU 合成完全够用。
@@ -353,8 +368,13 @@ def open_browser(
                     "--mute-audio",
                     # 删掉多余的 zygote / 渲染进程，限制 V8 堆
                     "--no-zygote",
-                    "--renderer-process-limit=2",
-                    "--js-flags=--max-old-space-size=448",
+                    # 只留一个渲染进程：实测抖音会额外开一个约 150MB 的渲染进程
+                    # （站内 iframe/预渲染），单页抓取用不到隔离，合并省内存。
+                    "--renderer-process-limit=1",
+                    # 网络服务并回浏览器进程（新版 Chromium 可能已忽略，无副作用）
+                    "--enable-features=NetworkServiceInProcess2",
+                    # 堆上限 384 → 320：抓取只读文字，实测够用，GC 稍勤但省内存
+                    "--js-flags=--max-old-space-size=320",
                     # 默认磁盘缓存 300MB+，落在持久卷上纯属浪费空间
                     "--disk-cache-size=67108864",
                     "--media-cache-size=8388608",
@@ -390,6 +410,41 @@ def open_browser(
                     raise
 
             ctx.set_default_timeout(timeout_ms)
+
+            # 视口自检：Xvfb 屏幕小于浏览器窗口时，Chromium 会把页面缩放到
+            # 可用区域（实测 1280x800 屏 → 内容区 1080x675），此后 Playwright
+            # 按 1280x800 算出的点击坐标全部偏移，表现为"点击成功但页面不动"。
+            # 这里把真实视口打出来，出问题不用再靠截图猜。
+            try:
+                if ctx.pages:
+                    info = ctx.pages[0].evaluate(
+                        "() => ({w: innerWidth, h: innerHeight,"
+                        " dpr: devicePixelRatio,"
+                        " scale: (window.visualViewport && visualViewport.scale) || 1})"
+                    )
+                    if (
+                        info.get("w") != VIEWPORT["width"]
+                        or info.get("h") != VIEWPORT["height"]
+                        or abs(float(info.get("scale") or 1) - 1) > 0.01
+                    ):
+                        log.warning("视口自检异常 %s（预期 %s），点击坐标可能偏移",
+                                    info, VIEWPORT)
+                    else:
+                        log.info("视口自检正常 %s", info)
+            except Exception:  # noqa: BLE001
+                log.debug("视口自检失败", exc_info=True)
+
+            # 浏览器自带的 WebUI（chrome:// 设置页之类）会单开一个渲染进程，
+            # 实测 165MB。抓取只用抖音页面，把这类页关掉。
+            try:
+                urls = [pg.url for pg in ctx.pages]
+                log.info("初始页面：%s", urls)
+                for pg in list(ctx.pages):
+                    if pg.url.startswith("chrome://"):
+                        pg.close()
+                        log.info("已关闭内置 WebUI 页面 %s", pg.url)
+            except Exception:  # noqa: BLE001
+                log.debug("清理初始页面失败", exc_info=True)
 
             try:
                 yield ctx

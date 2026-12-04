@@ -42,6 +42,23 @@ async function loadStatus() {
   }
 }
 
+async function loadSchedulerStatus() {
+  try {
+    const s = await api('/api/scheduler');
+    const hb = s.heartbeat || {};
+    const lastRun = hb.lastRunAt ? new Date(hb.lastRunAt * 1000).toLocaleString() : '尚未执行';
+    const age = s.heartbeatAgeSeconds == null ? '无心跳' : `${Math.round(s.heartbeatAgeSeconds)} 秒前`;
+    $('#schedulerStatus').innerHTML =
+      `<b>定时器：${s.alive ? '运行中' : '未运行或心跳过期'}</b>` +
+      ` · 服务器时间 ${escapeHtml(s.serverNow)}（${escapeHtml(s.timezone)}）` +
+      ` · 每天 ${escapeHtml(s.dailyTime)} · 总闸${s.dispatchEnabled ? '开启' : '关闭'}` +
+      ` · 最近心跳 ${escapeHtml(age)} · 最近执行 ${escapeHtml(lastRun)}` +
+      (hb.lastError ? `<div class="warnings">⚠ ${escapeHtml(hb.lastError)}</div>` : '');
+  } catch (e) {
+    $('#schedulerStatus').textContent = '定时器状态加载失败：' + e.message;
+  }
+}
+
 function renderAccountPicker() {
   const sel = $('#account');
   const list = state.accounts.filter((a) => a.worker === 'douyin');
@@ -77,6 +94,30 @@ $('#newAccount').addEventListener('click', async () => {
     $('#hint').textContent = `已创建账号「${r.label}」，现在可以扫码登录了`;
   } catch (e) {
     $('#hint').textContent = '创建账号失败：' + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+// 删除当前选中的账号（连同只被它引用的好友目标），用于清掉演示账号等遗留配置
+$('#delAccount').addEventListener('click', async () => {
+  const id = state.current;
+  if (!id) return;
+  const acc = state.accounts.find((a) => a.id === id);
+  const label = (acc && (acc.label || acc.id)) || id;
+  if (!window.confirm(`确定删除账号「${label}」？\n它的登录态与专属好友设置会一并移除，此操作不可恢复。`)) return;
+  const btn = $('#delAccount');
+  btn.disabled = true;
+  try {
+    const r = await api(`/api/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    state.current = '';
+    state.streakRows = [];
+    await loadStatus();
+    await loadSettings();
+    const extra = (r.removedTargets || []).length ? `，同时移除了 ${r.removedTargets.length} 个专属好友` : '';
+    $('#hint').textContent = `已删除账号「${label}」${extra}`;
+  } catch (e) {
+    $('#hint').textContent = '删除账号失败：' + e.message;
   } finally {
     btn.disabled = false;
   }
@@ -357,6 +398,76 @@ $('#saveContent').addEventListener('click', async () => {
   await saveAllSettings();
 });
 
+// ------------------------------------------------------------------ 通知设置
+async function loadNotifications() {
+  try {
+    const n = await api('/api/notifications');
+    $('#notifyEnabled').checked = !!n.enabled;
+    $('#barkEnabled').checked = !!(n.bark && n.bark.enabled);
+    $('#barkBaseUrl').value = (n.bark && n.bark.baseUrl) || '';
+    $('#barkDeviceKey').value = '';
+    $('#barkDeviceKey').placeholder = n.bark && n.bark.hasDeviceKey
+      ? `已配置（${n.bark.deviceKeyMasked}），留空不修改` : '填写设备 Key';
+    $('#barkGroup').value = (n.bark && n.bark.group) || 'sparkkeeper';
+    $('#barkLevel').value = (n.bark && n.bark.level) || 'active';
+    $('#webhookEnabled').checked = !!(n.webhook && n.webhook.enabled);
+    $('#webhookUrl').value = '';
+    $('#webhookUrl').placeholder = n.webhook && n.webhook.hasUrl
+      ? `已配置（${n.webhook.urlMasked}），留空不修改` : '填写 Webhook URL';
+    const events = new Set(n.events || []);
+    document.querySelectorAll('.notify-event').forEach((el) => { el.checked = events.has(el.value); });
+  } catch (e) {
+    $('#notifyMsg').textContent = '加载失败：' + e.message;
+  }
+}
+
+async function saveNotifications() {
+  const btn = $('#saveNotify');
+  btn.disabled = true;
+  $('#notifyMsg').textContent = '保存中…';
+  try {
+    await api('/api/notifications', {
+      method: 'POST',
+      body: JSON.stringify({
+        enabled: $('#notifyEnabled').checked,
+        events: Array.from(document.querySelectorAll('.notify-event:checked')).map((el) => el.value),
+        bark: {
+          enabled: $('#barkEnabled').checked,
+          baseUrl: $('#barkBaseUrl').value.trim(),
+          deviceKey: $('#barkDeviceKey').value.trim(),
+          group: $('#barkGroup').value.trim() || 'sparkkeeper',
+          level: $('#barkLevel').value,
+        },
+        webhook: {
+          enabled: $('#webhookEnabled').checked,
+          url: $('#webhookUrl').value.trim(),
+        },
+      }),
+    });
+    $('#notifyMsg').textContent = '✓ 已保存';
+    await loadNotifications();
+  } catch (e) {
+    $('#notifyMsg').textContent = '保存失败：' + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+$('#saveNotify').addEventListener('click', saveNotifications);
+$('#testNotify').addEventListener('click', async () => {
+  const btn = $('#testNotify');
+  btn.disabled = true;
+  $('#notifyMsg').textContent = '发送中…';
+  try {
+    const r = await api('/api/notifications/test', { method: 'POST' });
+    $('#notifyMsg').textContent = r.detail || (r.ok ? '发送成功' : '发送失败');
+  } catch (e) {
+    $('#notifyMsg').textContent = '测试失败：' + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 // ------------------------------------------------------------------ 火花状态
 $('#streaks').addEventListener('click', async () => {
   if (!state.current || state.streakBusy) return;
@@ -493,4 +604,7 @@ async function loadHistory() {
 }
 
 loadStatus().then(() => loadSettings());
+loadSchedulerStatus();
+loadNotifications();
+setInterval(loadSchedulerStatus, 30000);
 loadHistory();

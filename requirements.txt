@@ -2,4 +2,7 @@ fastapi>=0.110,<1.0
 uvicorn>=0.27,<1.0
 httpx>=0.26,<1.0
 pydantic>=2.6,<3.0
+# zoneinfo 在无系统 tzdata 的环境（Windows / 精简容器）必须靠这个包，否则
+# ZoneInfo('Asia/Shanghai') 抛 ZoneInfoNotFoundError，定时器每轮异常
+tzdata>=2024.1
 playwright>=1.65,<2.0

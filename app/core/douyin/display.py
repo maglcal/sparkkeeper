@@ -85,7 +85,10 @@ def _prepare_socket_dir() -> None:
 
 def _spawn(display: str) -> subprocess.Popen:
     # 1280x800 够私信浮层用；分辨率越大，Chromium 合成的图层位图越大。
-    cmd = ["Xvfb", display, "-screen", "0", "1280x800x24", "-nolisten", "tcp"]
+    # 屏幕必须比浏览器窗口大一圈：Xvfb 只有 1280x800 时，Chromium 的窗口
+    # 放不下，内容区被压成 1080x675 并整体缩放，Playwright 按 1280x800 算出的
+    # 点击坐标随之偏移——表现为"点击成功但页面不动"。加大屏幕即可避免缩放。
+    cmd = ["Xvfb", display, "-screen", "0", "1600x1000x24", "-nolisten", "tcp"]
     log.info("启动 Xvfb %s", " ".join(cmd))
     proc = subprocess.Popen(
         cmd,

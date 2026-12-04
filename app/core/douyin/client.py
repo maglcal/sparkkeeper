@@ -41,7 +41,25 @@ BUBBLE_SELECTOR = '[data-e2e="msg-item-content"]'
 # 字号单位是 CSS 像素，容器内固定视口，这些只是兜底等待时间
 OPEN_IM_WAIT_MS = 7000
 OPEN_CONV_WAIT_MS = 4500
-SEND_WAIT_MS = 5000
+SEND_WAIT_MS = 10000
+
+
+def _debug_shot(page, tag: str) -> None:
+    """发送链路失败现场截图（CDP 直拍，绕开 document.fonts.ready 卡死）。"""
+    try:
+        import base64
+        import pathlib
+
+        out = pathlib.Path(os.getenv("SPARKFLOW_QR_DIR", "/app/var/douyin-qr"))
+        out.mkdir(parents=True, exist_ok=True)
+        cdp = page.context.new_cdp_session(page)
+        data = cdp.send("Page.captureScreenshot", {"format": "jpeg", "quality": 70})
+        cdp.detach()
+        p = out / f"send-debug-{tag}-{time.strftime('%H%M%S')}.jpg"
+        p.write_bytes(base64.b64decode(data["data"]))
+        log.info("已保存发送失败现场截图：%s", p.name)
+    except Exception:  # noqa: BLE001
+        log.exception("保存发送失败截图失败（不影响主流程）")
 
 LOGIN_TEXTS = ("扫码登录", "验证码登录", "手机号登录", "登录后查看")
 ZWSP = "\u200b\u200c\u200d"
@@ -210,7 +228,18 @@ def open_im(page, *, wait_ms: int = OPEN_IM_WAIT_MS, block_images: bool | None =
         try:
             entry.click(timeout=8000)
         except Exception as exc:  # noqa: BLE001
-            return LoginState("need_login", f"点私信入口失败：{type(exc).__name__}")
+            # 偶发：页面还在渲染时入口元素已在 DOM 里但点不动（TimeoutError）。
+            # 这**不代表未登录**——直接报 need_login 会让上层放弃本轮，
+            # 用户看到的就是"明明登录了却抓不到好友"。这里退到坐标点击再试一次。
+            log.warning("私信入口常规点击失败（%s），改用坐标点击", type(exc).__name__)
+            try:
+                box = entry.bounding_box()
+                if box:
+                    page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                else:
+                    return LoginState("unknown", f"私信入口不可点：{type(exc).__name__}")
+            except Exception as exc2:  # noqa: BLE001
+                return LoginState("unknown", f"点私信入口失败：{type(exc2).__name__}")
 
         page.wait_for_timeout(wait_ms)
         state = detect_login(page)
@@ -334,11 +363,14 @@ def collect_all_conversations(page, *, max_scrolls: int = 15, rounds: int = 3) -
 
 
 def find_conversation(page, friend_name: str, *, max_scrolls: int = 10):
-    """按昵称精确匹配会话项，返回 (locator, 实际昵称) 或 (None, 原因)。
+    """按昵称匹配会话项，返回 (locator, 实际昵称) 或 (None, 原因)。
 
-    只做精确匹配：对不上就不发，宁可漏发也不发错人。
+    先精确匹配；精确匹配失败时，若整个列表里恰好只有一个昵称**包含**
+    目标名的会话，也用它（手动添加好友常少写装饰符号，如「丶许诺」写成
+    「许诺」）。包含匹配命中多个时宁可漏发也不发错人，把候选列出来。
     """
     want = _norm(friend_name)
+    fuzzy: list[tuple[object, str]] = []
     for attempt in range(max_scrolls):
         rows = page.locator(CONV_ITEM)
         count = rows.count()
@@ -350,8 +382,12 @@ def find_conversation(page, friend_name: str, *, max_scrolls: int = 10):
             except Exception:  # noqa: BLE001
                 continue
             name = _row_name(row)
-            if name and _norm(name) == want:
+            if not name:
+                continue
+            if _norm(name) == want:
                 return row, name
+            if want and want in _norm(name) and not _seen(fuzzy, name):
+                fuzzy.append((row, name))
 
         log.info("第 %d 轮未找到「%s」（可见 %d 项）", attempt + 1, friend_name, count)
         try:
@@ -363,7 +399,21 @@ def find_conversation(page, friend_name: str, *, max_scrolls: int = 10):
             page.wait_for_timeout(800)
         except Exception:  # noqa: BLE001
             break
+    if len(fuzzy) == 1:
+        row, name = fuzzy[0]
+        log.info("精确匹配失败，「%s」唯一命中包含匹配「%s」，按它发送", friend_name, name)
+        return row, name
+    if fuzzy:
+        names = "、".join(n for _, n in fuzzy[:6])
+        return None, (
+            f"昵称「{friend_name}」精确匹配失败，包含它的会话有 {len(fuzzy)} 个（{names}），"
+            "为避免发错人不发送；请把好友昵称改成列表里的完整名字"
+        )
     return None, f"会话列表里找不到昵称完全匹配「{friend_name}」的会话"
+
+
+def _seen(fuzzy: list, name: str) -> bool:
+    return any(n == name for _, n in fuzzy)
 
 
 def read_streak(page, friend_name: str) -> Streak | None:
@@ -438,6 +488,119 @@ def _count_sent(page, text: str) -> int:
     )
 
 
+# 输入框候选：主选择器失效时逐个尝试（抖音改版时 data-e2e 可能变）
+INPUT_SELECTORS = (
+    '[data-e2e="msg-input"] [contenteditable="true"]',
+    '[data-e2e="msg-input"]',
+    '[data-e2e="im-dialog"] [contenteditable="true"]',
+)
+
+# Xvfb 容器里 Playwright 的真实鼠标事件会被页面吃掉（登录验证环节已实证），
+# 发送链路全部改用 DOM 事件驱动，鼠标只作兜底。
+_DOM_CLICK_JS = r"""
+(el) => {
+  const targets = [el];
+  let p = el;
+  for (let i = 0; i < 6 && p; i++) {
+    p = p.parentElement;
+    if (p) targets.push(p);
+  }
+  for (const t of targets) {
+    const r = t.getBoundingClientRect();
+    const base = {
+      bubbles: true, cancelable: true, view: window,
+      clientX: r.x + r.width / 2, clientY: r.y + r.height / 2,
+    };
+    for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+      const ev = type.startsWith('pointer')
+        ? new PointerEvent(type, Object.assign({ pointerId: 1, isPrimary: true }, base))
+        : new MouseEvent(type, base);
+      t.dispatchEvent(ev);
+    }
+  }
+  return targets.length;
+}
+"""
+
+# contenteditable 不吃 value setter，用 execCommand 插入文本；
+# 这是浏览器原生编辑指令，Draft.js / Slate 这类编辑器都能收到 input 事件。
+_INSERT_TEXT_JS = r"""
+(el, text) => {
+  el.focus();
+  const sel = window.getSelection();
+  if (sel) {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    range.collapse(false);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+  return document.execCommand('insertText', false, text);
+}
+"""
+
+_DOM_ENTER_JS = r"""
+(el) => {
+  el.focus();
+  const base = { bubbles: true, cancelable: true, view: window, key: 'Enter',
+                 code: 'Enter', keyCode: 13, which: 13 };
+  for (const Ctor of ['KeyboardEvent']) {
+    for (const type of ['keydown', 'keypress', 'keyup']) {
+      el.dispatchEvent(new Ctor(type, base));
+    }
+  }
+  return true;
+}
+"""
+
+
+def _find_input(page):
+    """定位聊天输入框，返回 locator 或 None。"""
+    for sel in INPUT_SELECTORS:
+        try:
+            loc = page.locator(sel).first
+            if loc.count() and loc.is_visible():
+                return loc
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def _chat_opened(page) -> bool:
+    """聊天窗是否真的打开了：输入框可见，或标题区出现内容。
+
+    之前只靠 wait_for_timeout 硬等——点击没生效时白等 4.5 秒，
+    然后在一个根本没打开的窗口里找输入框，报「找不到输入框」。
+    """
+    return _find_input(page) is not None or bool(_chat_title(page))
+
+
+def _open_chat(page, row, name: str) -> bool:
+    """打开会话并确认真的打开了。DOM 点击优先，鼠标兜底。"""
+    try:
+        row.evaluate(_DOM_CLICK_JS)
+    except Exception as exc:  # noqa: BLE001
+        log.info("DOM 点击会话行异常：%s", type(exc).__name__)
+    deadline = time.time() + OPEN_CONV_WAIT_MS / 1000
+    while time.time() < deadline:
+        if _chat_opened(page):
+            return True
+        page.wait_for_timeout(500)
+    # DOM 点击没让聊天窗打开（可能监听在列表容器的别的事件上），鼠标再试一次
+    log.info("DOM 点击会话未打开聊天窗，改用鼠标点击兜底")
+    try:
+        row.click(timeout=4000)
+    except Exception as exc:  # noqa: BLE001
+        log.info("鼠标点击会话行失败：%s", type(exc).__name__)
+        return False
+    deadline = time.time() + OPEN_CONV_WAIT_MS / 1000
+    while time.time() < deadline:
+        if _chat_opened(page):
+            return True
+        page.wait_for_timeout(500)
+    return False
+
+
 def send_message(page, friend_name: str, text: str) -> tuple[bool, str, str]:
     """给指定好友发一条消息。
 
@@ -450,34 +613,60 @@ def send_message(page, friend_name: str, text: str) -> tuple[bool, str, str]:
         return False, "none", name
 
     log.info("打开会话：%s", name)
-    row.click()
-    page.wait_for_timeout(OPEN_CONV_WAIT_MS)
+    if not _open_chat(page, row, name):
+        return False, "none", "点击会话后聊天窗没有打开"
+
+    # 聊天窗刚点开时输入框组件尚未就绪，立刻写入+回车会被吞（2026-12-04 现场：
+    # 开窗 1.1s 即回车，Enter 无效且无任何报错）。等窗口稳定再动手。
+    page.wait_for_timeout(1500)
 
     title = _chat_title(page)
     if title and _norm(title) != _norm(name):
         return False, "none", f"聊天窗口对象不符：想要 {name}，实际 {title}"
 
-    try:
-        box = page.locator(INPUT_SELECTOR).first
-        box.wait_for(state="visible", timeout=15000)
-        box.click()
-    except Exception as exc:  # noqa: BLE001
-        return False, "none", f"找不到输入框：{type(exc).__name__}"
+    box = _find_input(page)
+    if box is None:
+        return False, "none", "聊天窗已打开但找不到输入框"
 
     before = _count_sent(page, text)
+    typed_ok = False
     try:
-        page.keyboard.type(text, delay=55)
-        page.wait_for_timeout(500)
-        typed = (box.inner_text() or "").strip()
-        if _norm(text) not in _norm(typed):
+        # 1) execCommand 原生插入（不依赖鼠标与键盘焦点链路）
+        try:
+            inserted = box.evaluate(_INSERT_TEXT_JS, text)
+            page.wait_for_timeout(400)
+            typed = (box.inner_text() or "").strip()
+            typed_ok = bool(inserted) and _norm(text) in _norm(typed)
+            if typed_ok:
+                log.info("输入框已写入文本（execCommand）")
+        except Exception as exc:  # noqa: BLE001
+            log.info("execCommand 输入失败：%s", type(exc).__name__)
+        # 2) 兜底：焦点 + 逐键输入
+        if not typed_ok:
+            box.evaluate("el => el.focus()")
+            page.keyboard.type(text, delay=55)
+            page.wait_for_timeout(500)
+            typed = (box.inner_text() or "").strip()
+            typed_ok = _norm(text) in _norm(typed)
+            if typed_ok:
+                log.info("输入框已写入文本（keyboard.type）")
+        if not typed_ok:
             return False, "none", "输入框内容与预期不一致，已放弃发送"
     except Exception as exc:  # noqa: BLE001
         return False, "none", f"输入失败：{type(exc).__name__}"
 
+    sent = False
     try:
         page.keyboard.press("Enter")
+        sent = True
+        log.info("已回车发送（keyboard）")
     except Exception as exc:  # noqa: BLE001
-        return False, "none", f"回车发送失败：{type(exc).__name__}"
+        log.info("keyboard 回车失败：%s，改用 DOM 回车", type(exc).__name__)
+    if not sent:
+        try:
+            box.evaluate(_DOM_ENTER_JS)
+        except Exception as exc:  # noqa: BLE001
+            return False, "none", f"回车发送失败：{type(exc).__name__}"
 
     # 回读：自己发出的这条文本出现了新的气泡、且无失败标记。
     # 不用气泡总数比较——DOM 只保留最近若干条，发前发后都取到上限，数量不会变。
@@ -490,7 +679,9 @@ def send_message(page, friend_name: str, text: str) -> tuple[bool, str, str]:
         if len(hits) > before:
             # hits[0] 是最新那条
             if hits and hits[0]["failed"]:
+                _debug_shot(page, "marked-failed")
                 return False, "none", f"消息已发出但页面标记失败（{name}）"
             return True, "page_echo", f"已发送给 {name}，页面已回显"
 
+    _debug_shot(page, "no-echo")
     return False, "none", f"发送后 {SEND_WAIT_MS // 1000} 秒内未见气泡回显"

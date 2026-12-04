@@ -13,13 +13,15 @@
 from __future__ import annotations
 
 import base64
+import json
 import os
+import re
 import threading
 import time
 import uuid
 from pathlib import Path
 
-from core.douyin import client
+from core.douyin import client, verify_probe
 from core.douyin.session import (
     has_session_cookie,
     has_session_cookie_on_disk,
@@ -50,7 +52,8 @@ QR_DEAD_HINTS = ("二维码已失效", "二维码已过期", "二维码失效", 
 # 扫码成功的信号。抖音扫码后二维码图片还挂在页面上（只是盖了层蒙版，
 # src 不变），所以"码还在"不能证明没人扫。这几个字样一出，就按"已扫码、
 # 等手机确认"处理：绝不换码、绝不重载。
-SCAN_HINTS = ("已扫码", "扫码成功", "扫描成功", "已扫描", "请在手机上确认", "在手机上确认")
+SCAN_HINTS = ("已扫码", "扫码成功", "扫描成功", "已扫描", "请在手机上确认",
+              "在手机上确认", "需在手机上进行确认", "手机上进行确认")
 
 QR_SELECTORS = (
     'img[src^="data:image"]',
@@ -103,7 +106,19 @@ SMS_OPTION_SELECTORS = (
 # 二次验证弹窗在 DOM 里是 <article>，登录表单的输入框在它外面。
 # 实测（52pojie 同款问题）：全页找"请输入验证码"会命中登录表单里那个
 # 隐藏框。所有验证相关查找都必须先锁定这个 article。
-VERIFY_ARTICLE_HINTS = ("身份验证", "短信已发送至", "登录双重验证", "接收短信验证码")
+VERIFY_ARTICLE_HINTS = (
+    "身份验证", "安全验证", "二次验证", "双重验证", "身份确认", "完成验证",
+    "短信已发送至", "接收短信验证码", "获取短信验证码",
+)
+# 登录弹窗（同一个 modal 里的另一套 UI）的专属文案。用它把登录表单
+# 从"验证弹窗"里排除掉：两边都有"验证"字样和验证码输入框。
+LOGIN_DIALOG_MARKERS = ("扫码登录", "验证码登录", "密码登录", "用户协议", "登录后免费")
+# 只在验证 UI 里出现、登录扫码页没有的文案。用来判断"验证层是不是真的在最上面"：
+# 这些字被别的层盖住时，elementFromPoint 命中不到它。
+VERIFY_LANDMARKS = (
+    "登录双重验证", "接收短信验证码", "手机短信验证", "短信验证码",
+    "身份验证", "安全验证", "短信已发送至", "获取短信验证码", "验证码已发送",
+)
 # 有的版本点了「接收短信验证码」后还要再点一次「发送短信验证」才真正发短信
 SEND_SMS_TEXT = "发送短信验证"# 验证阶段多久截一张现场图给前端（太快会拖慢页面）
 SCREEN_INTERVAL_SECONDS = 2.0
@@ -144,9 +159,16 @@ class LoginSession:
         self._last_text_dump = 0.0
         # 双重验证选择页点「短信验证码」的次数（只点一次，防反复触发）
         self._sms_clicks = 0
+        # 短信确认已发出的时刻：置上后 60 秒内不再点"获取验证码"，避免频控
+        self._sms_sent_at: float | None = None
         # 前端「发送短信验证码」按钮的请求标志：由 HTTP 线程置位，
         # 浏览器线程在 verify 轮询里执行真正的代点（sync API 非线程安全）
         self._pending_sms = False
+        # 验证页快照只存一次（进验证态那一刻），供排查真实 DOM 结构用
+        self._verify_dumped = False
+        self._verify_dumped_after = False
+        # 记录当前盯着的页面，页面被关掉/换新标签时用来迁移
+        self._page_id: int | None = None
         self._thread: threading.Thread | None = None
 
     # -- 对外 --
@@ -200,6 +222,7 @@ class LoginSession:
         # 手动请求要突破自动代点的次数上限与冷却，用户明确要重发短信
         self._sms_clicks = 0
         self._last_sms_click = 0.0
+        self._sms_sent_at = None
         self.detail = "正在代点「短信验证码」，请留意手机短信…"
         log.info("前端请求重发短信验证码 token=%s", self.token)
         return True
@@ -330,6 +353,85 @@ class LoginSession:
 
     # -- 二次验证 --
 
+    def _dump_verify(self, page, tag: str) -> None:
+        """进入验证态时存一份现场快照（真实 DOM / URL / iframe / 截图）。
+
+        验证页的文案在账号与灰度版本之间差异极大，之前几轮都栽在"猜文案"上。
+        存下来一次，后续按真实结构写选择器，不用再让用户反复扫码试。
+        """
+        try:
+            path = verify_probe.save(page, QR_DIR, tag, self.token)
+            if path is not None:
+                log.info("验证页快照：%s", path)
+                try:
+                    data = json.loads(Path(path).read_text(encoding="utf-8"))
+                    for line in verify_probe.summarize(data).splitlines()[:24]:
+                        log.info("  %s", line)
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception:  # noqa: BLE001
+            log.warning("验证页快照失败", exc_info=True)
+
+        # 验证 UI 在 shadow root 里，普通 DOM dump 抓不到它的完整结构，
+        # 单独把组件的 outerHTML 存一份——改选择器时照这个来。
+        try:
+            comp = self._verify_component(page)
+            if comp is not None:
+                html = comp.evaluate("e => e.outerHTML") or ""
+                (QR_DIR / f"verify-{tag}-{self.token}-component.html").write_text(
+                    html, encoding="utf-8"
+                )
+                log.info("验证组件文字：%r", self._component_text(comp)[:300])
+        except Exception:  # noqa: BLE001
+            log.debug("验证组件 HTML 导出失败", exc_info=True)
+
+    def _page_rank(self, p) -> tuple[int, int]:
+        """给候选页面打分：越像"验证页"分越高；同分时新开的标签优先。
+
+        为什么要看多页：抖音有些账号的二次验证会另开标签页到安全校验域，
+        我们只盯 ctx.pages[0] 的话，看到的是那个还挂着二维码的旧页面，
+        于是永远判不出"已进入验证"，用户端表现就是卡住不动。
+        """
+        try:
+            if p.is_closed():
+                return (-99, 0)
+            url = p.url or ""
+        except Exception:  # noqa: BLE001
+            return (-99, 0)
+        score = 0
+        if any(k in url for k in ("verify", "security", "sso", "passport", "captcha", "safe")):
+            score += 5
+        try:
+            text = p.evaluate("() => (document.body && document.body.innerText || '').slice(0, 3000)")
+        except Exception:  # noqa: BLE001
+            text = ""
+        if any(h in text for h in ("双重验证", "二次验证", "身份验证", "安全验证",
+                                   "接收短信", "验证码已发送", "完成验证")):
+            score += 3
+        if any(h in text for h in SCAN_HINTS):
+            score += 1
+        return (score, 1 if text else 0)
+
+    def _current_page(self, ctx, fallback):
+        """每轮取一次"该盯哪个页面"，兼容验证页新开标签。"""
+        try:
+            pages = [p for p in ctx.pages if not p.is_closed()]
+        except Exception:  # noqa: BLE001
+            return fallback
+        if not pages:
+            return fallback
+        ranked = sorted(pages, key=lambda p: self._page_rank(p))
+        best = ranked[-1]
+        if best is not fallback:
+            try:
+                log.info("切换观察页面 → %s（共 %d 个标签）", (best.url or "")[:120], len(pages))
+                for p in pages:
+                    log.info("  标签 %s score=%s", (p.url or "")[:120], self._page_rank(p))
+            except Exception:  # noqa: BLE001
+                pass
+            return best
+        return fallback
+
     def _page_text(self, page) -> str:
         """取页面可见文字，短超时——不能让它把轮询拖住。
 
@@ -337,11 +439,155 @@ class LoginSession:
         - locator("body").inner_text() 在抖音这种重页面上会拖到超时，静默返回空，
           验证弹窗于是永远识别不到。改用 evaluate（原生接口，不等待）。
         - 首页正文很长，截断太小会轮不到弹窗文案，给 6000。
+
+        注意：**innerText 跨不进 shadow DOM**。抖音的登录/验证组件是自定义元素，
+        弹窗文字全在 shadow root 里，光看 innerText 永远是一页空白登录框——
+        这也是之前"二次验证识别不出来"的根因之一。需要 shadow 文本时用
+        _shadow_text() 拼上。
         """
         try:
             return page.evaluate("() => (document.body && document.body.innerText) || ''")[:6000]
         except Exception:  # noqa: BLE001
             return ""
+
+    def _shadow_text(self, page) -> str:
+        """收集所有 shadow root 里的文字（穿透自定义元素）。"""
+        try:
+            return page.evaluate(
+                """() => {
+                    const parts = [];
+                    const seen = new Set();
+                    const walk = (root, depth) => {
+                        if (!root || depth > 40) return;
+                        let els;
+                        try { els = root.querySelectorAll('*'); } catch (e) { return; }
+                        for (const e of els) {
+                            if (!e.shadowRoot || seen.has(e.shadowRoot)) continue;
+                            seen.add(e.shadowRoot);
+                            parts.push(e.shadowRoot.textContent || '');
+                            walk(e.shadowRoot, depth + 1);
+                        }
+                    };
+                    walk(document.body, 0);
+                    return parts.join('\\n');
+                }"""
+            )[:8000]
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _verify_component(self, page):
+        """定位抖音的验证组件容器（class 前缀 uc_verification_component）。
+
+        这是真实的验证 UI：它挂在自定义元素的 shadow root 里，不是 <article>。
+        类名带构建哈希（uc_verification_component_typography-IDQpSA），
+        所以只能按前缀匹配。Playwright 的 CSS 选择器能穿透 shadow DOM。
+        """
+        for sel in ('[class*="uc_verification_component"]',
+                    '[class*="verification_component"]'):
+            try:
+                loc = page.locator(sel)
+                if loc.count():
+                    first = loc.first
+                    if first.is_visible():
+                        return first
+            except Exception:  # noqa: BLE001
+                continue
+        return None
+
+    def _is_on_top(self, loc) -> bool:
+        """这个元素在自己的中心点上是不是"最上层"（没有被别的层盖住）。
+
+        抖音把登录框和验证框放在同一套组件容器里（class 前缀都是
+        uc_verification_component），隐藏的那一层照样有尺寸、照样 is_visible，
+        按容器做命中测试分辨不出来。只能拿**验证专属的文案**当锚点，
+        看那个「点」到底落到了谁身上。
+        """
+        try:
+            return bool(
+                loc.evaluate(
+                    """e => {
+                        const r = e.getBoundingClientRect();
+                        if (r.width < 10 || r.height < 5) return false;
+                        const hit = document.elementFromPoint(
+                            r.x + r.width / 2, r.y + r.height / 2);
+                        if (!hit) return false;
+                        let n = hit, guard = 0;
+                        while (n && guard++ < 30) {
+                            if (n === e) return true;
+                            const root = n.getRootNode && n.getRootNode();
+                            n = n.parentElement || (root && root.host) || null;
+                        }
+                        return false;
+                    }"""
+                )
+            )
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _verify_active(self, page, comp=None) -> bool:
+        """验证 UI 是否真的显示在最上层（而不是预挂载在登录框后面的隐藏层）。
+
+        实测（2026-12-04）：登录弹窗一打开，「登录双重验证」这块 UI 就已经在
+        DOM 里、Playwright 也认为它可见，但屏幕上显示的是二维码扫码页。
+        按"存在即验证"判断会在扫码阶段就误判，然后去点看不见的按钮。
+
+        判据：验证专属文案里任意一条，在自己的位置上命中了自己。
+        """
+        now = time.time()
+        cached = getattr(self, "_active_cache", None)
+        if cached and now - cached[0] < 0.8:
+            return cached[1]
+
+        # 便宜的预检：连验证组件容器都没有，就不用去逐个文案做命中测试了
+        if comp is None:
+            comp = self._verify_component(page)
+        if comp is None:
+            self._active_cache = (now, False)
+            return False
+
+        result = False
+        for label in VERIFY_LANDMARKS:
+            try:
+                loc = page.get_by_text(label, exact=False)
+                n = loc.count()
+            except Exception:  # noqa: BLE001
+                continue
+            for i in range(min(n, 3)):
+                el = loc.nth(i)
+                try:
+                    if not el.is_visible():
+                        continue
+                    if self._is_on_top(el):
+                        result = True
+                        break
+                except Exception:  # noqa: BLE001
+                    continue
+            if result:
+                break
+        self._active_cache = (now, result)
+        return result
+
+    def _component_text(self, comp) -> str:
+        """读验证组件里的文字（locator 能穿透 shadow DOM）。"""
+        try:
+            return (comp.inner_text(timeout=800) or "").replace(" ", "")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _component_has_code_input(self, comp) -> bool:
+        try:
+            boxes = comp.locator("input")
+            for i in range(min(boxes.count(), 8)):
+                b = boxes.nth(i)
+                if not b.is_visible():
+                    continue
+                typ = (b.get_attribute("type") or "").lower()
+                if typ in ("button", "submit", "hidden", "checkbox", "radio"):
+                    continue
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
 
     def _has_code_input(self, page) -> bool:
         for sel in CODE_INPUT_SELECTORS:
@@ -371,22 +617,42 @@ class LoginSession:
         验证选择页里用户头像也是 data:image，base64 头部几乎一样，被误认成
         "码还在"导致验证页识别不出来。有精确 src 时只认精确相等；拿不到 src
         （截图路径）才退回"存在大图"的泛化判据。
+
+        还必须**真的可见**才算在：抖音关掉扫码弹层后有时把那张 img 留在 DOM 里
+        继续隐藏，只按 count() 判断的话会一直认为"码还在页面上"，验证页永远
+        识别不出来（用户表现：扫完就卡死，什么都不再变化）。
         """
         want = self._qr_src
         if want:
-            # Playwright 定位器能穿透 shadow DOM（querySelectorAll 不能），
-            # 用精确属性匹配；data URL 不含引号，可以安全拼进选择器。
+            # 先用 Playwright 定位器：它能穿透 shadow DOM，而 evaluate 里的
+            # document.querySelectorAll 穿不进去——抖音登录框是自定义元素，
+            # 二维码就在它的 shadow root 里。之前只按 evaluate 判断，于是
+            # 二维码明明显示着也报"不在页面上"，错判成"码已消失"。
             try:
-                if page.locator(f'img[src="{want}"]').count():
-                    return True
+                loc = page.locator(f'img[src="{want}"]')
+                n = loc.count()
+                for i in range(min(n, 3)):
+                    el = loc.nth(i)
+                    if not el.is_visible():
+                        continue
+                    box = el.bounding_box()
+                    if box and box["width"] >= 20 and box["height"] >= 20:
+                        return True
+                if n:
+                    return False
             except Exception:  # noqa: BLE001
                 pass
-            # evaluate 兜底
+            # evaluate 兜底（处理 src 被页面改写、或选择器转义异常的情况）
             try:
                 found = page.evaluate(
                     """(w) => {
                         const imgs = document.querySelectorAll('img[src^="data:image"]');
-                        for (const im of imgs) { if (im.src === w) return true; }
+                        for (const im of imgs) {
+                            if (im.src !== w) continue;
+                            const r = im.getBoundingClientRect();
+                            if (r.width < 20 || r.height < 20) continue;
+                            return true;
+                        }
                         return false;
                     }""",
                     want,
@@ -468,133 +734,554 @@ class LoginSession:
         return None
 
     def _verify_article(self, page):
-        """定位二次验证弹窗（<article>），找不到返回 None。"""
+        """定位二次验证弹窗（<article>），找不到返回 None。
+
+        判据分两层，避免两头都漏：
+        - 强文案命中（身份验证 / 安全验证 / 获取短信验证码 …）；
+        - 兜底：弹窗里有「验证码」输入框，且文字里有「验证」——有些灰度版本
+          标题只写「请完成验证」，光靠固定文案表匹配不上。
+
+        但必须先排掉登录弹窗：它本身也是 <article>，正文是「扫码登录 / 验证码登录 /
+        密码登录 / 获取验证码 / 登录即代表同意用户协议」，既含"验证"又有验证码
+        输入框，兜底判据会把它当成验证页（实测 2026-12-04 误判，导致一进页面
+        就"进入二次验证"并去点登录表单里的获取验证码）。
+        """
         try:
             articles = page.locator("article")
+            total = articles.count()
         except Exception:  # noqa: BLE001
             return None
-        for i in range(min(articles.count(), 10)):
+
+        best = None
+        for i in range(min(total, 10)):
             art = articles.nth(i)
             try:
                 if not art.is_visible():
                     continue
-                text = art.inner_text(timeout=500)
+                text = art.inner_text(timeout=600)
             except Exception:  # noqa: BLE001
                 continue
             if any(h in text for h in VERIFY_ARTICLE_HINTS):
                 return art
-        return None
+            # 登录弹窗：跳过，别拿它的验证码输入框当证据
+            if any(k in text for k in LOGIN_DIALOG_MARKERS):
+                continue
+            if best is None and "验证" in text:
+                try:
+                    if self._art_has_code_input(art):
+                        best = art
+                except Exception:  # noqa: BLE001
+                    pass
+        return best
+
+    def _art_has_code_input(self, art) -> bool:
+        """验证弹窗内部是否有可见的验证码输入框。
+
+        必须限定在 article 内：登录弹窗的手机号 tab 常驻一个「请输入验证码」，
+        全页搜永远为真，会把选择页误判成输码页从而永不代点。
+        """
+        try:
+            boxes = art.locator("input")
+            for i in range(min(boxes.count(), 8)):
+                b = boxes.nth(i)
+                if not b.is_visible():
+                    continue
+                typ = (b.get_attribute("type") or "").lower()
+                if typ in ("button", "submit", "hidden", "checkbox", "radio"):
+                    continue
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+    # 枚举弹窗内与"短信验证码"相关的节点。
+    # 注意关键词要放宽到「重新 / 已发送 / 秒」：按钮点下去后会变成
+    # 「重新获取(59s)」，里面既没有"验证码"也没有"短信"，只按这两个词过滤
+    # 会把倒计时状态整个过滤掉，于是把"已发出"误判成"没生效"。
+    _SMS_BUTTON_JS = r"""
+    (scope) => {
+      const out = [];
+      const KEY = /获取|发送|重发|重新|已发送|验证码|秒/;
+      const walk = (root) => {
+        let els;
+        try { els = root.querySelectorAll('*'); } catch (e) { return; }
+        for (const e of els) {
+          const t = (e.textContent || '').replace(/\s+/g, '');
+          if (t.length === 0 || t.length > 20) continue;
+          if (!KEY.test(t)) continue;
+          const r = e.getBoundingClientRect();
+          if (r.width < 10 || r.height < 8) continue;
+          let st;
+          try { st = getComputedStyle(e); } catch (err) { continue; }
+          if (st.visibility === 'hidden' || st.display === 'none' ||
+              parseFloat(st.opacity || '1') < 0.05) continue;
+          const cls = String(e.className || '');
+          const disabled = !!e.disabled || e.getAttribute('aria-disabled') === 'true' ||
+                           st.pointerEvents === 'none' || /disabled|is-disabled/i.test(cls);
+          out.push({
+            t: t, tag: e.tagName, cls: cls.slice(0, 60), disabled: disabled,
+            kids: e.childElementCount,
+            x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2),
+            w: Math.round(r.width), h: Math.round(r.height),
+          });
+          if (e.shadowRoot) walk(e.shadowRoot);
+        }
+      };
+      walk(scope);
+      const seen = new Set();
+      return out.filter(o => {
+        const k = o.x + ':' + o.y;
+        if (seen.has(k)) return false;
+        seen.add(k); return true;
+      });
+    }
+    """
+
+    @staticmethod
+    def _is_cooldown(text: str) -> bool:
+        """这段文字是不是"重发倒计时"（如「53s后重新发送」「重新获取(59s)」）。
+
+        实测坑：抖音把倒计时做在外层容器上，外层 div 没有 disabled 属性，
+        只有里面那个 span 是 disabled-fYAMJx。按 disabled 判断会认为按钮
+        可点，于是每 1.3 秒点一次倒计时按钮，白刷请求还可能触发频控。
+        """
+        t = (text or "").strip()
+        if not t:
+            return False
+        if re.search(r"\d+\s*(s|S|秒)", t):
+            return True
+        return ("后重新发送" in t) or ("后重发" in t)
+
+    @staticmethod
+    def _is_trigger(text: str) -> bool:
+        """这段文字是不是"发短信的按钮"。
+
+        要排除掉一类长得像的说明文字：「已发送至 138****8888」也含"发送"，
+        但它是手机号提示，点它没有任何反应（还可能选中一段文字）。
+        """
+        t = (text or "").strip()
+        if not t:
+            return False
+        if t.startswith("已发送") or "至" in t:
+            return False
+        return ("获取" in t) or t.startswith("发送") or ("重发" in t) or ("重新发送" in t)
+
+    @staticmethod
+    def _looks_sent(texts) -> bool:
+        """按钮是不是已经进入重发倒计时——这是"短信真的发出去了"的唯一证据。"""
+        for t in texts:
+            if not t:
+                continue
+            low = t.lower()
+            if "重新" in t or "已发送" in t or "秒" in t or "s)" in low or "s）" in low:
+                return True
+        return False
+
+    def _dialog_sms_buttons(self, art) -> list:
+        try:
+            return art.evaluate(self._SMS_BUTTON_JS) or []
+        except Exception as exc:  # noqa: BLE001
+            log.warning("枚举弹窗内验证码按钮失败：%s", type(exc).__name__)
+            return []
+
+    def _ensure_sms_sent(self, page, art) -> bool:
+        """弹窗已进入输码页时，点「获取短信验证码」把短信真正发出去。
+
+        这就是之前的死结：枚举候选时把含「获取 / 发送」的节点一律排除了
+        （当时是为躲登录表单里那个「获取验证码」），可验证页上唯一的发送
+        按钮恰好就叫「获取短信验证码」——程序从头到尾没点过它，所以短信
+        一条都不来，用户看到的就是"卡在获取短信验证码"这一步。
+        """
+        now = time.time()
+        # 短信一旦确认发出，就不再自动点第二次。
+        # 重发会让上一条码失效——用户正对着手机找码时被换掉，等于永远登不上。
+        # 要重发只能由用户点页面上的「发送短信验证码」按钮（那条路径会清掉此标记）。
+        if self._sms_sent_at:
+            return False
+
+        # 最硬的证据：页面自己写着「短信已发送至 176******79」。
+        # 比看按钮文案可靠得多——倒计时结束后按钮会变回「重新发送」，
+        # 按按钮文案判断会以为"从没发过"（实测 2026-12-04）。
+        head = self._component_text(art)
+        if ("已发送至" in head) or ("验证码已发送" in head):
+            self._sms_sent_at = now
+            self.detail = "验证码已发送到手机，请填入短信验证码完成登录"
+            log.info("页面显示「短信已发送至…」，标记已发出，等待用户填码")
+            return False
+
+        if self._sms_clicks >= 4:
+            return False
+        if now - getattr(self, "_last_sms_click", 0.0) < 5:
+            return False
+
+        btns = [b for b in self._dialog_sms_buttons(art) if b.get("t")]
+        log.debug("弹窗内验证码相关节点：%s", btns)
+        triggers = [b for b in btns if self._is_trigger(b["t"])]
+        # 倒计时中的按钮不算"可点"：它只有标签变化，点了也没用
+        enabled = [b for b in triggers
+                   if not b.get("disabled") and not self._is_cooldown(b["t"])]
+        if not enabled:
+            # 只剩倒计时（「53s后重新发送」）说明短信其实已经发过，等用户填码
+            if self._looks_sent([b["t"] for b in triggers]):
+                if not self._sms_sent_at:
+                    log.info("按钮处于重发倒计时，判定短信已发出，等待用户填码")
+                self._sms_sent_at = self._sms_sent_at or now
+                self.detail = "验证码已发送到手机，请填入短信验证码完成登录"
+            else:
+                log.info("弹窗内没有可点的发送按钮：%s", triggers)
+            return False
+
+        cand = min(enabled, key=lambda o: (o.get("kids", 0), o["y"]))
+        try:
+            # 容器（Xvfb 无窗口管理器）里 page.mouse.click 实测打不中按钮，
+            # 日志显示"已点击"但页面毫无反应。先按文本用 DOM 事件点，
+            # 失败才退回坐标点击。
+            dom_hit = self._dom_click_text(art, cand["t"])
+            if not dom_hit:
+                page.mouse.move(cand["x"], cand["y"])
+                page.wait_for_timeout(100)
+                page.mouse.click(cand["x"], cand["y"])
+            self._sms_clicks += 1
+            self._last_sms_click = time.time()
+            log.info("已点击「%s」(%d,%d) 第 %d 次（DOM=%s），等待短信下发",
+                     cand["t"], cand["x"], cand["y"], self._sms_clicks, dom_hit)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("点击验证码按钮失败：%s", exc)
+            return False
+
+        # 点完立刻回读按钮文字：变成「重新获取 / 已发送 / 59s」才算真的发出去了。
+        # 没变多半是弹出了滑块或二次确认——存一份现场，下一轮才知道该干嘛。
+        page.wait_for_timeout(1300)
+        after = [b.get("t") for b in self._dialog_sms_buttons(art)]
+        log.info("点击后按钮文字：%s", after)
+        changed = self._looks_sent(after)
+        if changed:
+            self._sms_sent_at = time.time()
+            self.detail = "短信验证码已发出，请查收手机短信并填入验证码"
+            log.info("短信已发出（按钮进入重发倒计时）")
+            self._capture_screen(page)
+            return True
+
+        log.warning("点了按钮但文字没进倒计时，可能弹出了滑块/二次确认，已存现场")
+        if not self._verify_dumped_after:
+            self._verify_dumped_after = True
+            self._dump_verify(page, "after-sms")
+        self.detail = "已点「获取短信验证码」，页面没有进入倒计时，请看下方画面"
+        self._capture_screen(page)
+        return True
 
     def _click_sms_option(self, page) -> bool:
-        """在「登录双重验证」选择页点「短信验证码」，让短信真正发出。
+        """推进二次验证里的短信这一步。返回 True 表示这一轮确实操作了页面。
 
-        选择页只是菜单，不点短信那一项，手机永远收不到验证码；容器里的
-        页面用户够不着，只能由我们代点。返回 True 表示这一轮确实点了。
+        两种形态分开处理，之前混在一起就是"卡在获取短信验证码"的根因：
+        A. 弹窗已在输码页（有验证码输入框）→ 点「获取短信验证码」把短信发出去；
+           这个按钮名字里带「获取」，旧代码把它当噪声排除了，于是永远不发短信。
+        B. 弹窗是选择验证方式的菜单 → 点「短信验证 / 接收短信验证码」那一项。
 
-        守卫（任一命中就不点，避免把已打开的短信页又点回选择页）：
-        - 验证弹窗内部已进入输码页（弹窗里有可见验证码输入框）；
-        - 点击已达上限 / 冷却期内。
         注意不能用全页 _has_code_input 判断：登录弹窗手机号 tab 常驻一个
-        "请输入验证码"框，全页看永远 True，会把选择页误判成输码页、永不代点。
+        "请输入验证码"框，全页看永远 True，会把选择页误判成输码页。
         实测坑：Playwright 的 text= 选择器点击"成功"但页面不动（同文案
         多节点、监听挂在外层行卡片），所以枚举真实可见节点后按坐标点。
         """
-        # 已在输码页：短信已经发了，别再点，否则可能把页面点回菜单。
-        # 只在验证弹窗 <article> 内部找，避开登录表单的常驻输入框。
-        art = self._verify_article(page)
-        if art:
+        # 优先认抖音自带的验证组件（shadow DOM 里的真实 UI），
+        # 但它可能是预挂载在登录框后面的隐藏层——必须命中测试确认在最上层，
+        # 否则会在扫码阶段盲点坐标，打到下面的登录表单上。
+        comp = self._verify_component(page)
+        if comp is not None and not self._verify_active(page, comp):
+            comp = None
+        # 其次才退回 <article> 兜底（老版本/其它灰度）
+        scope = comp or self._verify_article(page)
+        if scope is None:
+            # 没有验证弹窗就什么都不点：全页乱点会点到登录表单里的
+            # 「获取验证码」，把手机号登录流程搅乱
+            return False
+
+        # 情况 A：弹窗已经在输码页 → 该做的是「把短信发出去」。
+        # 这里必须允许点「获取短信验证码」——它就是发短信的开关。
+        if self._art_has_code_input(scope):
+            return self._ensure_sms_sent(page, scope)
+
+        # 情况 B：弹窗是"选择验证方式"菜单 → 点短信那一项。
+        # 选项的顺序和文案都不固定（实测同一账号不同次进入，顺序会变，
+        # 文案也有「接收短信验证码 / 手机短信验证 / 短信验证登录」等多种），
+        # 所以不能按固定文案或固定位置点：枚举菜单里所有可点的行，按语义
+        # 打分挑出短信行，逐个试，点到真正进入输码页为止。
+        # 用 Playwright 定位器而不是 document.querySelectorAll：菜单项在
+        # 自定义元素的 shadow root 里，evaluate 里的选择器根本进不去
+        # （实测：页面上明明有「接收短信验证码」，全页枚举出来是空的）。
+        if self._sms_clicks >= 6:
+            return False
+        if time.time() - getattr(self, "_last_sms_click", 0.0) < 5:
+            return False
+
+        candidates = self._sms_option_candidates(scope)
+        if not candidates:
+            log.info("验证菜单里没找到可点的短信行；组件文字=%r",
+                     self._component_text(scope)[:300])
+            return False
+
+        log.info("验证菜单候选行：%s",
+                 [(c["text"][:24], c["score"]) for c in candidates])
+
+        for cand in candidates:
+            el, label, score = cand["el"], cand["text"], cand["score"]
+            if score <= 0:
+                continue
             try:
-                boxes = art.locator('input')
-                for i in range(min(boxes.count(), 6)):
-                    b = boxes.nth(i)
-                    if b.is_visible():
-                        typ = (b.get_attribute("type") or "").lower()
-                        if typ not in ("button", "submit", "hidden"):
-                            log.info("验证弹窗内已有可见输入框，判定已进入输码页，跳过代点短信选项")
-                            return False
+                el.scroll_into_view_if_needed(timeout=1500)
             except Exception:  # noqa: BLE001
                 pass
-        # 点太多次会把选择页点乱，最多 3 次（含真机慢响应的重试）
-        if self._sms_clicks >= 3:
-            return False
-        # 冷却：防止连环快点
-        if time.time() - getattr(self, "_last_sms_click", 0.0) < 6:
-            return False
-        try:
-            info = page.evaluate(
-                """() => {
-                    const out = [];
-                    // 文案随账号/版本而异：「接收短信验证码」「手机短信验证」「短信验证码」
-                    // 都算；但排除「发送短信验证 / 获取验证码 / 重新发送」这类动作按钮，
-                    // 其中「发送短信验证」在选择页第 4 项，点了会触发 douyin:// 唤端挡屏。
-                    const EXCLUDE = ['发送', '获取', '重新', '已发送', '已获取'];
-                    for (const e of document.querySelectorAll('body *')) {
-                        const t = (e.textContent || '').trim();
-                        if (!t.includes('短信')) continue;
-                        if (t.length > 24) continue;
-                        if (EXCLUDE.some(k => t.includes(k))) continue;
-                        const r = e.getBoundingClientRect();
-                        if (r.width < 5 || r.height < 5) continue;
-                        const st = getComputedStyle(e);
-                        if (st.visibility === 'hidden' || st.display === 'none' || +st.opacity === 0) continue;
-                        // 有子元素时优先取里层纯文字节点（事件会冒泡到行卡片），
-                        // 但要排除父级整行文字过长的情况（上面已按长度过滤）。
-                        out.push({t, tag: e.tagName, cls: String(e.className).slice(0, 60),
-                                  kids: e.childElementCount,
-                                  x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2)});
-                    }
-                    // 去掉完全相同的坐标（父子节点同中心），保留最内层的
-                    const seen = new Set();
-                    return out.filter(o => {
-                        const k = o.x + ':' + o.y + ':' + o.t;
-                        if (seen.has(k)) return false;
-                        seen.add(k); return true;
-                    });
-                }"""
-            )
-        except Exception as exc:  # noqa: BLE001
-            log.warning("枚举短信选项失败：%s", type(exc).__name__)
-            return False
-        if not info:
-            # 留诊断：把验证弹窗里的文字打出来，方便下次定位文案差异
-            art = self._verify_article(page)
-            at = ""
-            try:
-                at = art.inner_text(timeout=500)[:200].replace("\n", " | ") if art else ""
-            except Exception:  # noqa: BLE001
-                pass
-            log.info("页面上没找到含「短信」的可点选项节点；验证弹窗文字=%r", at)
-            return False
-        log.info("短信选项候选节点：%s", info)
-        # 优先选叶子/里层节点（kids 最少），点击冒泡到行卡片即可触发
-        cand = min(info, key=lambda o: (o.get("kids", 0), o["y"]))
-        try:
-            page.mouse.move(cand["x"], cand["y"])
-            page.wait_for_timeout(120)
-            page.mouse.click(cand["x"], cand["y"])
+            # DOM 优先：容器里 el.click() 实测"成功但没反应"，DOM 事件才生效
+            clicked = self._dom_click_el(el)
+            if not clicked:
+                try:
+                    el.click(timeout=3000)
+                    clicked = True
+                except Exception as exc:  # noqa: BLE001
+                    log.info("点击候选行「%s」失败：%s", label[:20], type(exc).__name__)
             self._sms_clicks += 1
             self._last_sms_click = time.time()
-            log.info("已按坐标点击短信选项「%s」(%d, %d) 第 %d 次",
-                     cand.get("t", "?"), cand["x"], cand["y"], self._sms_clicks)
+            log.info("已点击验证方式「%s」第 %d 次（DOM=%s）",
+                     label[:20], self._sms_clicks, clicked)
+            page.wait_for_timeout(1500)
+            # 点完必须回读：菜单项点了没反应（坐标偏移/监听在别的层）时
+            # 旧代码直接 return True，于是每轮都"点成功"，短信永远不发。
+            if self._left_option_menu(scope):
+                log.info("已进入输码页（点击生效）")
+                return True
+            log.warning("点击「%s」后仍停在选择页，改用鼠标点击兜底", label[:20])
+            try:
+                el.click(timeout=2500)
+                page.wait_for_timeout(1500)
+                if self._left_option_menu(scope):
+                    log.info("鼠标兜底点击「%s」生效", label[:20])
+                    return True
+            except Exception as exc:  # noqa: BLE001
+                log.info("鼠标兜底点击「%s」失败：%s", label[:20], type(exc).__name__)
+            log.warning("「%s」的两种点击都没生效，换下一行", label[:20])
+
+        return False
+
+    # 语义打分：只要行的文字里带「短信」就优先，刷脸/密码直接排除。
+    # 这样「接收短信验证码」排在第一，「发送短信验证」（输码页里的重发按钮）
+    # 也能被识别；顺序变化、文案微调都不影响。
+    @staticmethod
+    def _sms_row_score(text: str) -> int:
+        t = (text or "").replace(" ", "")
+        if not t:
+            return 0
+        if "刷脸" in t or "密码" in t:
+            return -1
+        if "短信" in t and ("验证" in t or "接收" in t):
+            return 3
+        if "短信" in t:
+            return 2
+        if "验证码" in t:
+            return 1
+        return 0
+
+    def _sms_option_candidates(self, scope) -> list[dict]:
+        """枚举验证方式菜单里的可点行，按与短信的相关度排序。
+
+        行容器的 class 名随灰度会变（实测 uc_verification_component_list_item-XXXX），
+        所以用属性包含匹配；再退到 role=button / li。父子节点会重复命中，
+        按坐标去重，只保留最外层可见的行。
+        """
+        rows: list[dict] = []
+        seen: set[tuple[int, int]] = set()
+        handles = []
+        for sel in ("[class*='list_item']", "[role='button']", "li"):
+            try:
+                loc = scope.locator(sel)
+                n = min(loc.count(), 12)
+            except Exception:  # noqa: BLE001
+                continue
+            for i in range(n):
+                handles.append(loc.nth(i))
+        for el in handles:
+            try:
+                if not el.is_visible():
+                    continue
+                box = el.bounding_box()
+                if not box or box["height"] < 28 or box["width"] < 100:
+                    continue
+                # 只按左下角去重：内层文本节点/图标与整行不同高度，
+                # 用 y 近似即可把同一行归并。
+                key = (round(box["x"]), round(box["y"]))
+                if key in seen:
+                    continue
+                text = (el.inner_text() or "").strip().replace("\n", " ")
+                if not text:
+                    continue
+                seen.add(key)
+                rows.append({"el": el, "text": text,
+                             "score": self._sms_row_score(text)})
+            except Exception:  # noqa: BLE001
+                continue
+        rows.sort(key=lambda r: -r["score"])
+        return rows
+
+    def _left_option_menu(self, scope) -> bool:
+        """是否已离开"选择验证方式"菜单（进入输码页 / 短信已发出）。"""
+        try:
+            if self._art_has_code_input(scope):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        text = ""
+        try:
+            text = self._component_text(scope) or ""
+        except Exception:  # noqa: BLE001
+            pass
+        return any(k in text for k in ("短信已发送至", "重新发送", "请输入验证码"))
+
+    # 选择页的监听不在文本节点上，Playwright 按坐标点又可能因页面缩放而偏移。
+    # 兜底直接对菜单行元素（及其祖先链）派发一整套指针事件，让 React 的
+    # 合成事件收到——不依赖鼠标坐标，也不依赖文本节点的层级。
+    _DOM_CLICK_EL_JS = r"""
+    (el) => {
+      const targets = [el];
+      let p = el;
+      for (let i = 0; i < 6 && p; i++) {
+        p = p.parentElement;
+        if (p) targets.push(p);
+      }
+      for (const t of targets) {
+        const r = t.getBoundingClientRect();
+        const base = {
+          bubbles: true, cancelable: true, view: window,
+          clientX: r.x + r.width / 2, clientY: r.y + r.height / 2,
+        };
+        for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+          const ev = type.startsWith('pointer')
+            ? new PointerEvent(type, Object.assign({ pointerId: 1, isPrimary: true }, base))
+            : new MouseEvent(type, base);
+          t.dispatchEvent(ev);
+        }
+      }
+      return targets.length;
+    }
+    """
+
+    def _dom_click_el(self, el) -> bool:
+        try:
+            return bool(el.evaluate(self._DOM_CLICK_EL_JS))
         except Exception as exc:  # noqa: BLE001
-            log.warning("点击短信选项失败：%s", exc)
+            log.info("DOM 兜底点击异常：%s", type(exc).__name__)
             return False
-        # 有的版本选完方式还要点一次「发送短信验证」才真正发短信。
-        # 但只在已进入"输码页"时才补点：选择菜单的第 4 个选项也叫
-        # 「发送短信验证」（实测 2026-12-03），菜单还在时点它会触发
-        # douyin:// 唤端链接，弹出 Chromium 系统对话框把整个页面挡死。
-        page.wait_for_timeout(900)
-        if self._has_code_input(page):
-            art = self._verify_article(page)
-            if art:
+
+    # React 受控输入框：直接 el.value = x 会被 onChange 回写覆盖，
+    # 必须走原生 setter 再派发 input 事件，React 才认这次修改。
+    _NATIVE_SET_VALUE_JS = r"""
+    (el, value) => {
+      const proto = (el instanceof HTMLTextAreaElement)
+        ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+      el.focus();
+      if (desc && desc.set) desc.set.call(el, ''); else el.value = '';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      if (desc && desc.set) desc.set.call(el, value); else el.value = value;
+      for (const t of ['input', 'change', 'keyup']) {
+        el.dispatchEvent(new Event(t, { bubbles: true }));
+      }
+      return el.value || '';
+    }
+    """
+
+    def _native_set_value(self, el, value: str) -> str:
+        try:
+            return str(el.evaluate(self._NATIVE_SET_VALUE_JS, value) or "")
+        except Exception as exc:  # noqa: BLE001
+            log.info("原生赋值失败：%s", type(exc).__name__)
+            return ""
+
+    def _submit_verify(self, scope, otp) -> bool:
+        """点验证码弹窗里的「验证」按钮。
+
+        优先 DOM 事件：容器里鼠标点击实测打不中（点了页面没反应），
+        而 DOM click 能正常触发 React 的 onClick。按钮禁用时跳过，
+        避免空点耗掉一轮。
+        """
+        for label in ("验证", "确定", "下一步", "提交", "登录"):
+            try:
+                loc = scope.get_by_text(label, exact=True)
+                n = min(loc.count(), 4)
+            except Exception:  # noqa: BLE001
+                continue
+            for i in range(n):
+                btn = loc.nth(i)
                 try:
-                    send = art.get_by_text(SEND_SMS_TEXT, exact=True)
-                    if send.count() and send.first.is_visible():
-                        send.first.click()
-                        log.info("已补点「%s」", SEND_SMS_TEXT)
+                    if not btn.is_visible():
+                        continue
+                    box = btn.bounding_box()
+                    if not box or box["height"] < 24:
+                        continue
+                    disabled = btn.evaluate(
+                        "el => !!(el.disabled || el.getAttribute('aria-disabled') === 'true')"
+                    )
+                    if disabled:
+                        log.info("按钮「%s」仍是禁用态，先不点", label)
+                        continue
+                    if self._dom_click_el(btn):
+                        log.info("已用 DOM 事件提交「%s」", label)
+                        return True
+                    btn.click(timeout=2000)
+                    log.info("已用鼠标提交「%s」", label)
+                    return True
                 except Exception as exc:  # noqa: BLE001
-                    log.debug("补点发送按钮失败：%s", type(exc).__name__)
-        return True
+                    log.info("点「%s」失败：%s", label, type(exc).__name__)
+                    continue
+        try:
+            otp.press("Enter")
+            log.info("已按回车提交")
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    _DOM_FIND_TEXT_JS = r"""
+    (scope, needle) => {
+      const hits = [];
+      const walk = (root) => {
+        for (const el of root.querySelectorAll('*')) {
+          if (el.shadowRoot) walk(el.shadowRoot);
+          const t = (el.innerText || '').trim();
+          if (!t || t.length > 40) continue;
+          if (t.indexOf(needle) >= 0) hits.push(el);
+        }
+      };
+      try { walk(scope); } catch (e) { return 0; }
+      if (!hits.length) return 0;
+      const el = hits[hits.length - 1];
+      const targets = [el];
+      let p = el;
+      for (let i = 0; i < 6 && p; i++) {
+        p = p.parentElement;
+        if (p) targets.push(p);
+      }
+      for (const t of targets) {
+        const r = t.getBoundingClientRect();
+        if (r.width < 1 || r.height < 1) continue;
+        const base = {
+          bubbles: true, cancelable: true, view: window,
+          clientX: r.x + r.width / 2, clientY: r.y + r.height / 2,
+        };
+        for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+          const ev = type.startsWith('pointer')
+            ? new PointerEvent(type, Object.assign({ pointerId: 1, isPrimary: true }, base))
+            : new MouseEvent(type, base);
+          t.dispatchEvent(ev);
+        }
+      }
+      return targets.length;
+    }
+    """
+
+    def _dom_click_text(self, scope, needle: str) -> bool:
+        try:
+            return bool(scope.evaluate(self._DOM_FIND_TEXT_JS, needle))
+        except Exception as exc:  # noqa: BLE001
+            log.info("按文本 DOM 点击「%s」异常：%s", needle[:16], type(exc).__name__)
+            return False
 
     def _detect_verify(self, page) -> dict | None:
         """页面是否停在二次验证步骤；返回给前端的描述。
@@ -606,14 +1293,38 @@ class LoginSession:
           3) 还挂着二维码、或同时有手机号框 + 验证码框 → 这是登录表单，继续等扫码。
         这里只"看见"验证步骤，不做任何绕过——验证必须由账号主人完成。
         """
-        text = self._page_text(page).replace(" ", "")
-        has_code = self._has_code_input(page)
-        has_phone = self._has_phone_input(page)
+        # 抖音的登录/验证组件是自定义元素，文字都在 shadow root 里，
+        # body.innerText 看不到。判定必须把 shadow 文本也算进去。
+        text = (self._page_text(page) + "\n" + self._shadow_text(page)).replace(" ", "")
         qr_present = self._qr_present(page)
         hit = next((h for h in VERIFY_TEXT_HINTS if h.replace(" ", "") in text), None)
 
+        # 验证组件可能只是"预挂载"在登录框后面，必须命中测试确认它在最上层
+        # 才算真的进入验证——否则扫码阶段就会被误判（实测 2026-12-04）。
+        comp = None
+        try:
+            comp = self._verify_component(page)
+            verify_active = bool(comp) and self._verify_active(page, comp)
+        except Exception:  # noqa: BLE001
+            verify_active = False
+        if not verify_active:
+            comp = None
+        comp_text = self._component_text(comp) if comp is not None else ""
+
+        # 输入框是否存在要按"验证组件内"算：登录表单那些 input 也在 shadow 里，
+        # 全页搜会给所有场景都返回 True，needCode 就永远为真、前端一直显示填码框。
+        if comp is not None:
+            has_code = self._component_has_code_input(comp)
+        else:
+            has_code = self._has_code_input(page)
+        has_phone = self._has_phone_input(page)
+        try:
+            has_dialog = self._verify_article(page) is not None
+        except Exception:  # noqa: BLE001
+            has_dialog = False
+
         phone_hits = ("扫描成功", "扫码成功", "请在手机上确认", "在手机上确认",
-                      "打开抖音App", "确认登录")
+                      "需在手机上进行确认", "打开抖音App", "确认登录")
         strong_hits = ("身份验证", "安全验证", "二次验证", "双重验证", "身份确认",
                        "环境异常", "异常环境", "刷脸验证",
                        "验证码已发送", "接收短信")
@@ -626,12 +1337,15 @@ class LoginSession:
         if any(h in text for h in phone_hits):
             kind = "phone"
             hit = next(h for h in phone_hits if h in text)
-        # 2) 我们发出的二维码还挂在页面上 → 一定是"等扫码"。登录弹窗的
+        # 2) 验证组件确实盖在最上层 → 二次验证
+        elif verify_active:
+            kind = "code" if (has_code or "验证码" in comp_text) else "other"
+        # 3) 我们发出的二维码还挂在页面上 → 一定是"等扫码"。登录弹窗的
         #    手机号 tab 自带「获取验证码」字样（实测 2026-12-03 误判现场），
         #    它出现在等码阶段属于正常，绝不能当成验证页。
         elif qr_present:
             return None
-        # 3) 码已离屏 + 强验证字样 → 真正的验证页
+        # 4) 码已离屏 + 强验证字样 → 真正的验证页
         elif (hit := next((h for h in strong_hits if h in text), None)):
             kind = "code" if (has_code or "验证码" in hit) else "other"
         elif has_code and not has_phone:
@@ -641,14 +1355,15 @@ class LoginSession:
             return None
 
         if kind == "code" and has_code:
-            hint = "账号开启了二次验证，请输入手机收到的验证码"
+            hint = "验证码已发送到手机，请填入短信验证码完成登录"
         elif kind == "code":
             hint = "页面要求输入验证码，但没定位到输入框，请对照下方画面操作"
         elif kind == "phone":
             hint = "已扫码，请在手机抖音上确认登录"
-        elif "双重验证" in text or "身份确认" in text:
-            # 抖音的「登录双重验证」选择页（短信/刷脸/密码），还没进到输码步骤。
-            # 短信不会自己发，由登录线程代点「接收短信验证码」。
+        elif "接收短信" in comp_text and not has_code:
+            # 「登录双重验证」选择页：短信不会自己发，要点「接收短信验证码」
+            hint = "已进入登录双重验证，正在自动选择「接收短信验证码」，请留意手机短信"
+        elif "双重验证" in comp_text or "身份确认" in comp_text:
             hint = "已触发登录双重验证，正在自动选择「接收短信验证码」，请留意手机短信"
         else:
             hint = f"页面要求额外验证（{hit}），请看下方画面按提示操作"
@@ -657,8 +1372,12 @@ class LoginSession:
             "needCode": has_code,
             "hasPhoneInput": has_phone,
             "qrPresent": qr_present,
+            "hasDialog": has_dialog,
+            "hasComponent": bool(comp),
+            "componentText": comp_text[:200],
+            "url": (getattr(page, "url", "") or "")[:200],
             "hint": hint,
-            "matched": hit,
+            "matched": hit or (comp_text[:20] if comp_text else None),
         }
 
     def _capture_screen(self, page) -> None:
@@ -682,41 +1401,65 @@ class LoginSession:
     def _apply_pending_code(self, page) -> None:
         """把前端交来的验证码填进页面并提交。
 
-        首选：在验证弹窗（<article>）内部按语义找输入框和「验证」按钮——
-        登录表单的同名输入框都在弹窗外面，全页搜必踩坑（52pojie 实测同款）。
-        兜底：枚举全页可见输入框按坐标点进去键盘输入。
+        首选：在验证组件内部按语义找输入框和「验证」按钮。
+        为什么不能用全页/全页 evaluate：验证 UI 在自定义元素的 shadow root 里，
+        `document.querySelectorAll('input')` 一个都看不到；登录表单的同名输入框
+        又在外层，全页搜必然填错框。Playwright 的 locator 能穿透 shadow DOM。
+        兜底：枚举可见输入框（穿透 shadow）按坐标点进去键盘输入。
         """
         code = self._pending_code
         if not code:
             return
         self._pending_code = None
 
-        art = self._verify_article(page)
-        if art:
+        scope = self._verify_component(page) or self._verify_article(page)
+        if scope is not None:
             try:
-                otp = art.get_by_role("textbox", name="请输入验证码").last
-                if otp.count() and otp.is_visible():
-                    otp.click(timeout=3000)
-                    otp.fill("")
-                    otp.type(code, delay=60)
-                    page.wait_for_timeout(400)
-                    submitted = False
+                otp = None
+                boxes = scope.locator("input")
+                for i in range(min(boxes.count(), 8)):
+                    b = boxes.nth(i)
+                    if not b.is_visible():
+                        continue
+                    typ = (b.get_attribute("type") or "").lower()
+                    if typ in ("button", "submit", "hidden", "checkbox", "radio"):
+                        continue
+                    otp = b
+                    break
+                if otp is not None:
+                    log.info("选中输码框：placeholder=%r aria=%r type=%r",
+                             otp.get_attribute("placeholder"), otp.get_attribute("aria-label"),
+                             otp.get_attribute("type"))
+                    # 容器（Xvfb 无窗口管理器）里 Playwright 的真实鼠标点击/键盘
+                    # 焦点经常打不中目标，input 里留不下值——截图实测输码框是空的，
+                    # 于是「验证」按钮一直禁用。改成：focus() 拿焦点 + 原生 setter
+                    # 写值 + 派发 input 事件（React 受控组件也认），不依赖坐标。
                     try:
-                        btn = art.get_by_text("验证", exact=True).last
-                        if btn.count() and btn.is_visible():
-                            btn.click(timeout=3000)
-                            submitted = True
+                        otp.focus()
                     except Exception:  # noqa: BLE001
-                        pass
-                    if not submitted:
-                        otp.press("Enter")
+                        log.info("输码框 focus 失败，继续尝试赋值")
+                    got = self._native_set_value(otp, code)
+                    if got != code:
+                        log.info("原生赋值后值为 %r，补一次键盘输入", (got or "")[:12])
+                        try:
+                            otp.fill("")
+                            otp.type(code, delay=60)
+                        except Exception as exc:  # noqa: BLE001
+                            log.info("键盘输入失败：%s", type(exc).__name__)
+                        try:
+                            got = otp.input_value()
+                        except Exception:  # noqa: BLE001
+                            got = ""
+                    log.info("输码框当前值：%r", (got or "")[:12])
+                    page.wait_for_timeout(300)
+                    submitted = self._submit_verify(scope, otp)
                     self.detail = "验证码已提交，等待验证结果…"
-                    log.info("验证码已在弹窗内提交（%d 位，点按钮=%s）", len(code), submitted)
+                    log.info("验证码已在验证组件内提交（%d 位，点按钮=%s）", len(code), submitted)
                     page.wait_for_timeout(1500)
                     self._code_tries = 0
                     return
             except Exception as exc:  # noqa: BLE001
-                log.warning("弹窗内代填失败，转坐标兜底：%s", type(exc).__name__)
+                log.warning("验证组件内代填失败，转坐标兜底：%s", type(exc).__name__)
         self._fill_code_by_coords(page, code)
 
     def _fill_code_by_coords(self, page, code: str) -> None:
@@ -928,6 +1671,8 @@ class LoginSession:
                 # 等扫码：cookie 出现即成功；码旧了或页面判死就自动换新码。
                 # 扫完若被拦到二次验证页，转 verify 状态——不结束会话、倒计时往后延。
                 while time.time() < self.deadline and not self._cancelled:
+                    # 验证页可能被抖音开在新标签里：每轮重新选一次该盯哪个页面
+                    page = self._current_page(ctx, page)
                     if has_session_cookie(ctx):
                         # 让 cookie / localStorage 落盘，否则关掉浏览器就丢了
                         page.wait_for_timeout(2500)
@@ -936,8 +1681,20 @@ class LoginSession:
 
                     verify = self._detect_verify(page)
                     if verify is not None:
-                        if self.state != "verify" or self.verify != verify:
-                            log.info("进入二次验证 %s", verify)
+                        # 只在"形态"变化时打日志：verify 里带 componentText（含倒计时秒数），
+                        # 整块比较会每秒都判定为变化，日志刷屏还拖慢轮询。
+                        key = (verify.get("kind"), verify.get("needCode"), verify.get("hasComponent"))
+                        prev = self.verify or {}
+                        prev_key = (prev.get("kind"), prev.get("needCode"), prev.get("hasComponent"))
+                        if self.state != "verify" or key != prev_key:
+                            log.info("进入二次验证 %s",
+                                     {k: verify.get(k) for k in
+                                      ("kind", "needCode", "hasComponent", "componentText", "hint")})
+                        if not self._verify_dumped:
+                            # 进验证态的第一时间存现场：此刻 DOM 还是原始结构，
+                            # 再晚就可能被我们自己的点击改掉
+                            self._verify_dumped = True
+                            self._dump_verify(page, "in")
                         self.verify = verify
                         self.state = "verify"
                         self.detail = verify["hint"]
@@ -964,6 +1721,10 @@ class LoginSession:
                             self.detail = "已自动选择「短信验证码」，请查收短信并填入验证码"
                             self._capture_screen(page)
                             page.wait_for_timeout(1500)
+                            if not self._verify_dumped_after:
+                                # 点完再看一眼：点了到底有没有让页面变化，靠这个判断
+                                self._verify_dumped_after = True
+                                self._dump_verify(page, "after-click")
                             continue
                         if self._pending_code:
                             self._apply_pending_code(page)
@@ -978,6 +1739,8 @@ class LoginSession:
                         self.verify = None
                         self._pending_code = None
                         self._code_tries = 0
+                        self._verify_dumped = False
+                        self._verify_dumped_after = False
                         self.detail = "请用抖音 App 扫码登录"
 
                     self._debug_text(page)
@@ -1011,6 +1774,11 @@ class LoginSession:
                         self._qr_gone_dumped = True
                         self._dump_debug(page, "qrgone")
                         log.info("二维码已从页面消失（cookie 未出现、未见文字信号），已留现场图")
+                        # 码没了但我们又说不出这是什么页面——正是"卡住"的形态。
+                        # 把完整 DOM 存下来，之后按真实结构改判断，不用再猜。
+                        if not self._verify_dumped:
+                            self._verify_dumped = True
+                            self._dump_verify(page, "qrgone")
                         self.detail = "二维码已离屏，正在确认登录状态…"
                         self.deadline = max(self.deadline, time.time() + SCANNED_GRACE_SECONDS)
 

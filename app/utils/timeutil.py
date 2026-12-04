@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 import os
-from datetime import datetime, time, timedelta
+from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+# 固定 +8 兜底时区：tzdata 缺失等极端情况下调度仍能按中国时间工作，
+# 而不是让 ZoneInfoNotFoundError 每轮炸掉定时器
+_FALLBACK_TZ = timezone(timedelta(hours=8), "UTC+08:00")
 
-def get_tz(name: str | None = None) -> ZoneInfo:
-    return ZoneInfo(name or os.getenv("TZ", "Asia/Shanghai"))
+
+def get_tz(name: str | None = None):
+    try:
+        return ZoneInfo(name or os.getenv("TZ", "Asia/Shanghai"))
+    except Exception:  # ZoneInfoNotFoundError 等：降级到固定 +8，保证调度不中断
+        return _FALLBACK_TZ
 
 
 def now_in(tz: ZoneInfo) -> datetime:

@@ -65,7 +65,7 @@ def test_old_config_gets_douyin_account_and_daily_time(script, tmp_path, monkeyp
     assert "douyin" in data["workers"], "账号引用的 worker 必须同时有定义"
     assert "window" not in data["dispatch"], "旧时间窗应被移除"
     assert data["dispatch"]["dailyTime"] == "09:00"
-    assert data["dispatch"]["maxAttemptsPerDay"] == 1
+    assert data["dispatch"]["maxAttemptsPerDay"] == 3, "失败重试上限应抬到 3（sent 仍按天去重）"
     assert "offsetMinutesBeforeWindow" not in data["patrol"]
 
 
@@ -86,7 +86,7 @@ def test_backup_written_and_rerun_is_idempotent(script, tmp_path, monkeypatch):
 def test_healthy_config_untouched(script, tmp_path, monkeypatch):
     p = tmp_path / "config.json"
     good = {
-        "dispatch": {"enabled": True, "dailyTime": "08:30", "maxAttemptsPerDay": 1},
+        "dispatch": {"enabled": True, "dailyTime": "08:30", "maxAttemptsPerDay": 3},
         "patrol": {"enabled": True},
         "accounts": [
             {"id": "douyin-main", "label": "主号", "enabled": True,

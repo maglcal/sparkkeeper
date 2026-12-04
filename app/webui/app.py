@@ -134,6 +134,35 @@ def status(request: Request):
     }
 
 
+@app.get("/api/scheduler")
+def scheduler_status(request: Request):
+    """定时器心跳与当前调度配置，用于排查「页面正常但定时不触发」。"""
+    _guard(request)
+    from core.scheduler_status import read_heartbeat
+    from utils.timeutil import get_tz, now_in
+
+    config = load_config()
+    hb = read_heartbeat()
+    now = now_in(get_tz(config.get("timezone")))
+    age = None
+    alive = False
+    if hb:
+        try:
+            age = max(0.0, time.time() - float(hb.get("updatedAt") or 0))
+            alive = age <= 180
+        except (TypeError, ValueError):
+            pass
+    return {
+        "serverNow": now.isoformat(timespec="seconds"),
+        "timezone": config.get("timezone", "Asia/Shanghai"),
+        "dispatchEnabled": bool(config["dispatch"].get("enabled", True)),
+        "dailyTime": config["dispatch"].get("dailyTime", "09:00"),
+        "alive": alive,
+        "heartbeatAgeSeconds": round(age, 1) if age is not None else None,
+        "heartbeat": hb,
+    }
+
+
 @app.post("/api/accounts")
 async def create_account(request: Request):
     """新建一个抖音账号。
@@ -181,6 +210,37 @@ def _account_or_404(config: dict, account_id: str) -> dict:
     if acc is None:
         raise HTTPException(status_code=404, detail=f"配置里没有账号 {account_id}")
     return acc
+
+
+@app.delete("/api/accounts/{account_id}")
+async def delete_account(account_id: str, request: Request):
+    """删除账号，同时清掉只被它引用的目标好友（避免孤儿目标每天被调度跳过）。"""
+    _guard(request)
+    from core.config import save_config
+
+    config = load_config()
+    acc = _account_or_404(config, account_id)
+    if acc.get("worker") == "douyin" and account_id == "douyin-main":
+        # 允许删除，但没有抖音账号时控制台没法登录，提示交给前端确认框
+        pass
+    config["accounts"] = [a for a in config["accounts"] if a.get("id") != account_id]
+
+    removed_targets: list[str] = []
+    other_refs = {
+        t for a in config["accounts"] if isinstance(a, dict)
+        for t in (a.get("targets") or [])
+    }
+    kept: list[dict] = []
+    for t in config["targets"]:
+        if isinstance(t, dict) and t.get("id") not in other_refs:
+            removed_targets.append(str(t.get("id")))
+            continue
+        kept.append(t)
+    config["targets"] = kept
+
+    save_config(config)
+    log.info("删除账号 id=%s，随之移除目标 %s", account_id, removed_targets)
+    return {"ok": True, "id": account_id, "removedTargets": removed_targets}
 
 
 def _targets_of(config: dict, account_id: str) -> list[dict]:
@@ -307,7 +367,9 @@ async def save_settings(request: Request, account_id: str):
     dh, dm = parse_daily_time(body.get("dailyTime"))
     daily_time = f"{dh:02d}:{dm:02d}"
     config["dispatch"]["dailyTime"] = daily_time
-    config["dispatch"]["maxAttemptsPerDay"] = 1
+    # maxAttemptsPerDay 不在这里写死：失败重试上限由 _migrate/ensure_config
+    # 统一保底为 3（sent/needs_verification 仍按天去重），设置页写 1 会让
+    # 配置文件与运行时语义打架（2026-12-04 现场排查）。
     config["dispatch"].pop("window", None)  # 清掉旧版窗口字段
 
     default_text = str(body.get("defaultText") or "").strip() or "在"
@@ -326,6 +388,95 @@ async def save_settings(request: Request, account_id: str):
         "defaultText": default_text,
         "note": f"设置已保存，每天 {daily_time} 自动给每位好友发一条；当天已发过不会重复",
     }
+
+
+def _mask_secret(value: str) -> str:
+    value = str(value or "")
+    if not value:
+        return ""
+    if len(value) <= 6:
+        return "•" * len(value)
+    return value[:3] + "•" * max(3, len(value) - 6) + value[-3:]
+
+
+@app.get("/api/notifications")
+def get_notifications(request: Request):
+    _guard(request)
+    config = load_config()
+    n = config.get("notifications") or {}
+    channels = n.get("channels") or {}
+    bark = channels.get("bark") or {}
+    webhook = channels.get("webhook") or {}
+    bark_key = str(bark.get("deviceKey") or "")
+    webhook_url = str(webhook.get("url") or "")
+    return {
+        "enabled": bool(n.get("enabled", False)),
+        "events": list(n.get("events") or []),
+        "bark": {
+            "enabled": bool(bark.get("enabled", False)),
+            "baseUrl": str(bark.get("baseUrl") or ""),
+            "deviceKeyMasked": _mask_secret(bark_key),
+            "hasDeviceKey": bool(bark_key),
+            "group": str(bark.get("group") or "sparkkeeper"),
+            "level": str(bark.get("level") or "active"),
+        },
+        "webhook": {
+            "enabled": bool(webhook.get("enabled", False)),
+            "urlMasked": _mask_secret(webhook_url),
+            "hasUrl": bool(webhook_url),
+        },
+    }
+
+
+@app.post("/api/notifications")
+async def save_notifications(request: Request):
+    _guard(request)
+    from core.config import save_config
+
+    config = load_config()
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是对象")
+
+    n = config.setdefault("notifications", {})
+    channels = n.setdefault("channels", {})
+    bark = channels.setdefault("bark", {})
+    webhook = channels.setdefault("webhook", {})
+    n["enabled"] = bool(body.get("enabled", False))
+    allowed_events = {"task.completed", "task.failed", "patrol.failed", "daily.summary"}
+    n["events"] = [e for e in (body.get("events") or []) if e in allowed_events]
+
+    bark["enabled"] = bool((body.get("bark") or {}).get("enabled", False))
+    bark["baseUrl"] = str((body.get("bark") or {}).get("baseUrl") or "").strip()
+    bark["group"] = str((body.get("bark") or {}).get("group") or "sparkkeeper").strip()
+    bark["level"] = str((body.get("bark") or {}).get("level") or "active").strip()
+    new_key = str((body.get("bark") or {}).get("deviceKey") or "").strip()
+    if new_key and "•" not in new_key:
+        bark["deviceKey"] = new_key
+
+    webhook["enabled"] = bool((body.get("webhook") or {}).get("enabled", False))
+    new_url = str((body.get("webhook") or {}).get("url") or "").strip()
+    if new_url and "•" not in new_url:
+        webhook["url"] = new_url
+
+    save_config(config)
+    log.info("通知设置已保存 enabled=%s events=%s", n["enabled"], n["events"])
+    return {"ok": True, "note": "通知设置已保存"}
+
+
+@app.post("/api/notifications/test")
+def test_notification(request: Request):
+    _guard(request)
+    from core.notifications import notify
+
+    config = load_config()
+    if not (config.get("notifications") or {}).get("enabled"):
+        raise HTTPException(status_code=400, detail="请先启用通知并保存")
+    ok = notify(config, "task.completed", "火花管家测试通知：如果你收到这条消息，说明通知通道已配置成功。")
+    return {"ok": ok, "detail": "发送成功" if ok else "发送失败，请检查地址/密钥或查看日志"}
 
 
 @app.get("/api/history")

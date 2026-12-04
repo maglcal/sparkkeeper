@@ -8,11 +8,14 @@
 from __future__ import annotations
 
 import argparse
+import os
 import time
 
 from core.config import load_config
 from core.dispatcher import run_tasks
+from core.scheduler_status import write_heartbeat
 from utils.logging import get_logger, setup_logging
+from utils.timeutil import get_tz, now_in
 
 setup_logging()
 log = get_logger("cron")
@@ -27,9 +30,47 @@ def main() -> int:
     args = p.parse_args()
 
     config = load_config()
+    last_run_at: float | None = None
+    last_outcomes: list[dict] = []
+    last_error = ""
+
+    def heartbeat(*, reached: bool = False, running: bool = False) -> None:
+        # 心跳写不出去绝不能把定时进程带死（尤其在异常分支里调用时）
+        try:
+            now = now_in(get_tz(config.get("timezone")))
+            write_heartbeat(
+                {
+                    "pid": os.getpid(),
+                    "now": now.isoformat(timespec="seconds"),
+                    "timezone": config.get("timezone", "Asia/Shanghai"),
+                    "dailyTime": config.get("dispatch", {}).get("dailyTime", "09:00"),
+                    "dispatchEnabled": bool(config.get("dispatch", {}).get("enabled", True)),
+                    "reached": reached,
+                    "running": running,
+                    "lastRunAt": last_run_at,
+                    "lastOutcomes": last_outcomes,
+                    "lastError": last_error,
+                }
+            )
+        except Exception:  # noqa: BLE001
+            log.exception("写心跳失败（不影响调度）")
+
     # 启动即检查一次：未到当天时间点会跳过；到点则补发当天一条。
-    # 同一好友当天是否已发由状态库幂等保证，重复检查不会重复发送。
-    run_tasks(config)
+    # 启动阶段异常不能让整个定时进程退出，否则 Web 仍在跑、调度却早已死了。
+    try:
+        from core.scheduler import Scheduler
+
+        reached = bool(config.get("dispatch", {}).get("enabled", True)) and Scheduler(config).daily_time_reached()
+        heartbeat(reached=reached)
+        outcomes = run_tasks(config)
+        if reached:
+            last_run_at = time.time()
+            last_outcomes = outcomes
+        heartbeat(reached=reached)
+    except Exception as exc:  # noqa: BLE001
+        last_error = f"{type(exc).__name__}: {exc}"
+        log.exception("启动时调度异常，将继续等待下一轮：%s", last_error)
+        heartbeat()
     if not args.loop:
         return 0
 
@@ -39,17 +80,29 @@ def main() -> int:
         try:
             config = load_config()
         except Exception as exc:  # noqa: BLE001
+            last_error = f"重新加载配置失败：{type(exc).__name__}"
             log.warning("重新加载配置失败，沿用上一份：%s", type(exc).__name__)
+            heartbeat()
+            continue
         if not config.get("dispatch", {}).get("enabled", True):
+            heartbeat()
             continue
         # 只判断"是否到点"；重复触发由状态库按天去重挡住
         from core.scheduler import Scheduler
 
         try:
-            if Scheduler(config).daily_time_reached():
-                run_tasks(config)
+            reached = Scheduler(config).daily_time_reached()
+            heartbeat(reached=reached)
+            if reached:
+                log.info("已到每天发送时间，开始一轮调度")
+                last_outcomes = run_tasks(config)
+                last_run_at = time.time()
+                last_error = ""
+                heartbeat(reached=True)
         except Exception as exc:
-            log.exception("定时调度异常：%s", type(exc).__name__)
+            last_error = f"{type(exc).__name__}: {exc}"
+            log.exception("定时调度异常：%s", last_error)
+            heartbeat()
 
 
 if __name__ == "__main__":

@@ -92,8 +92,10 @@ class Scheduler:
                     if target is None or not target.enabled:
                         outcome.skipped += 1
                         continue
-                    # 续火花一天一条：每个好友当天只发一次，重跑也不会重复
-                    max_attempts = int(self.config["dispatch"].get("maxAttemptsPerDay", 1))
+                    # 续火花一天一条：sent / needs_verification 当天不再重发；
+                    # failed 占用一次尝试但允许再试（maxAttemptsPerDay 是失败重试上限），
+                    # 否则一次偶发失败就把当天锁死，用户看到的就是"重跑全是跳过"。
+                    max_attempts = int(self.config["dispatch"].get("maxAttemptsPerDay", 3))
                     if not self.store.claim(acc.id, tid, day, max_attempts):
                         outcome.skipped += 1
                         continue
@@ -135,7 +137,15 @@ class Scheduler:
                 outcomes.append(outcome)
 
         failed = sum(o.failed for o in outcomes)
+        sent = sum(o.sent for o in outcomes)
+        uncertain = sum(o.uncertain for o in outcomes)
         if failed:
             notify(self.config, "task.failed", f"本轮发送失败 {failed} 个目标")
+        if sent or failed or uncertain:
+            notify(
+                self.config,
+                "task.completed",
+                f"本轮发送完成：成功 {sent}，失败 {failed}，待核验 {uncertain}",
+            )
         log.info("调度完成：%s", [o.__dict__ for o in outcomes])
         return outcomes

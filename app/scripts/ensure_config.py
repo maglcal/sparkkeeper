@@ -132,9 +132,15 @@ def main() -> int:
     if not isinstance(dispatch.get("dailyTime"), str):
         dispatch["dailyTime"] = "09:00"
         changed = True
-    if dispatch.get("maxAttemptsPerDay") != 1:
-        dispatch["maxAttemptsPerDay"] = 1
+    # 失败重试上限：老配置的 1 会在一次偶发失败后锁死当天，统一抬到 3
+    try:
+        attempts = int(dispatch.get("maxAttemptsPerDay", 0))
+    except (TypeError, ValueError):
+        attempts = 0
+    if attempts < 3:
+        dispatch["maxAttemptsPerDay"] = 3
         changed = True
+        notes.append("失败重试上限调整为 3（已发送仍按天去重）")
     patrol = data.get("patrol")
     if isinstance(patrol, dict) and "offsetMinutesBeforeWindow" in patrol:
         patrol.pop("offsetMinutesBeforeWindow", None)

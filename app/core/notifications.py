@@ -33,8 +33,13 @@ def _post(url: str, payload: dict) -> bool:
         return False
 
 
+def _setting(channel: dict, key: str, env_name: str) -> str:
+    """环境变量优先；未设置时允许从私有 config.json 读取（控制台可配置）。"""
+    return env_secret(env_name) or str(channel.get(key) or "").strip()
+
+
 def _send_webhook(channel: dict, event: str, text: str) -> bool:
-    url = env_secret(channel.get("urlEnv", "SPARKFLOW_NOTIFY_WEBHOOK_URL"))
+    url = _setting(channel, "url", channel.get("urlEnv", "SPARKFLOW_NOTIFY_WEBHOOK_URL"))
     if not url:
         log.warning("webhook 通道已启用但未配置 URL 环境变量，跳过")
         return False
@@ -46,8 +51,8 @@ def _send_webhook(channel: dict, event: str, text: str) -> bool:
 
 def _send_bark(channel: dict, event: str, text: str) -> bool:
     """Bark V2：POST {base}/push，key 放 body，兼容公共服务与自建服务。"""
-    base = env_secret(channel.get("baseUrlEnv", "SPARKFLOW_BARK_BASE_URL"))
-    key = env_secret(channel.get("deviceKeyEnv", "SPARKFLOW_BARK_DEVICE_KEY"))
+    base = _setting(channel, "baseUrl", channel.get("baseUrlEnv", "SPARKFLOW_BARK_BASE_URL"))
+    key = _setting(channel, "deviceKey", channel.get("deviceKeyEnv", "SPARKFLOW_BARK_DEVICE_KEY"))
     if not base or not key:
         log.warning("Bark 通道已启用但未配置 base URL 或 device key 环境变量，跳过")
         return False

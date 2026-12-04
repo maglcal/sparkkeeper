@@ -28,7 +28,9 @@ fi
 if [ -z "$HAVE_X" ] && command -v Xvfb >/dev/null 2>&1; then
   mkdir -p /tmp/.X11-unix 2>/dev/null && chmod 1777 /tmp/.X11-unix 2>/dev/null || true
   export DISPLAY=:99
-  Xvfb :99 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 &
+  # 屏幕要比浏览器内容区（1280x800）大：屏幕不够大时 Chromium 会把页面
+  # 缩放到可用区域，Playwright 的点击坐标随之偏移，点了没反应。
+  Xvfb :99 -screen 0 1600x1000x24 -nolisten tcp >/dev/null 2>&1 &
   XVFB_PID=$!
   sleep 1
   echo "[serve_all] Xvfb 已启动 DISPLAY=$DISPLAY pid=$XVFB_PID"
@@ -59,8 +61,19 @@ cleanup() {
 }
 trap cleanup INT TERM
 
-# POSIX wait 不带 -n：等待 web（前台主进程），退出即清理调度器
-wait "$WEB_PID"
-STATUS=$?
+# 两个进程都必须活着：定时器异常退出时 Web 仍正常，旧逻辑会让容器一直不重启，
+# 表现就是「页面能打开、定时任务却再也没触发」。这里发现任一进程退出就结束容器，
+# 交给 compose 的 restart: unless-stopped 拉起。
+STATUS=0
+while kill -0 "$SCHED_PID" 2>/dev/null && kill -0 "$WEB_PID" 2>/dev/null; do
+  sleep 5
+done
+if ! kill -0 "$WEB_PID" 2>/dev/null; then
+  wait "$WEB_PID"
+  STATUS=$?
+else
+  echo "[serve_all] 定时器进程已退出，准备重启容器" >&2
+  STATUS=1
+fi
 cleanup
 exit "$STATUS"

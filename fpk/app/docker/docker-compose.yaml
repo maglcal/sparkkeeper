@@ -1,9 +1,18 @@
 services:
   sparkkeeper:
     # 飞牛不现场构建镜像，此处必须是已推送到公共仓库的真实引用
-    image: crpi-jrlxnpgdofwh5fht.cn-chengdu.personal.cr.aliyuncs.com/maglcal/sparkkeeper:v0.2.0-dev24
+    image: crpi-jrlxnpgdofwh5fht.cn-chengdu.personal.cr.aliyuncs.com/maglcal/sparkkeeper:v0.2.0-dev28
     container_name: sparkkeeper
     restart: unless-stopped
+    # 4G 小主机保护：没有硬上限时浏览器峰值会拖死整个系统（现场已复现卡死）。
+    # 实测抓取/发送峰值约 1GB，登录验证略高；限到 1.5G 后最坏情况只是容器内
+    # Chromium 被回收、本轮任务失败重试，宿主机不再被拖死。memswap 与 limit
+    # 相同 = 禁止额外换页，避免把系统 swap 也吃光。
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    # 浏览器渲染会吃满所有核导致桌面卡顿；限到 2 核保宿主机响应。
+    cpus: 2.0
+    pids_limit: 300
     # /dev/shm 是 tmpfs，占用的是宿主机内存。4G 机器给 512MB 太重，
     # 而且 Chromium 已带 --disable-dev-shm-usage 会走 /tmp，256MB 足够兜底。
     shm_size: 256mb
@@ -16,6 +25,8 @@ services:
       # 登录态与浏览器 profile 必须落在持久卷上，否则容器重建要重新扫码
       SPARKFLOW_PROFILE_ROOT: /app/var/douyin
       SPARKFLOW_QR_DIR: /app/var/douyin-qr
+      # 同一时刻只允许一个浏览器实例（登录/抓取/发送共用闸门）
+      SPARKFLOW_BROWSER_CONCURRENCY: "1"
       SPARKFLOW_WEBHOOK_URL: ${SPARKFLOW_WEBHOOK_URL:-}
       SPARKFLOW_SCRIPT_CMD: ${SPARKFLOW_SCRIPT_CMD:-}
       SPARKFLOW_NOTIFY_WEBHOOK_URL: ${SPARKFLOW_NOTIFY_WEBHOOK_URL:-}
