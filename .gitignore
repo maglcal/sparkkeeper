@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+data/
+logs/
+config.json
+.env
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+*.fpk
+
+# 本地调试数据与临时文件（含真实配置/登录态）
+local-test/
+tmp/
+tmp_*.png

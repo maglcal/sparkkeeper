@@ -1,0 +1,16 @@
+# 构建镜像时排除，避免臃肿与数据泄露
+.git
+.gitignore
+data/
+logs/
+tests/
+docs/
+fpk/
+*.md
+config.json
+.env
+.env.*
+**/__pycache__
+**/*.pyc
+**/*.pyo
+.DS_Store

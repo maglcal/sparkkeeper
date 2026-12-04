@@ -1,0 +1,23 @@
+{
+  "docker-project": {
+    "projects": [
+      {
+        "name": "sparkkeeper",
+        "path": "docker"
+      }
+    ]
+  },
+  "data-share": {
+    "shares": [
+      {
+        "name": "sparkkeeper"
+      },
+      {
+        "name": "sparkkeeper/data"
+      },
+      {
+        "name": "sparkkeeper/etc"
+      }
+    ]
+  }
+}

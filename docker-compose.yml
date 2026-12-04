@@ -1,0 +1,59 @@
+services:
+  # Web 控制台：配置管理、手动触发、状态/历史查询
+  web:
+    build: .
+    image: sparkflow-nas:local
+    container_name: sparkflow-web
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      SPARKFLOW_UI_TOKEN: ${SPARKFLOW_UI_TOKEN:-}
+      SPARKFLOW_CONFIG_FILE: /app/config.json
+      SPARKFLOW_STATE_FILE: /app/data/state.db
+      SPARKFLOW_STORAGE_KEY_FILE: ${SPARKFLOW_STORAGE_KEY_FILE:-}
+      SPARKFLOW_NOTIFY_WEBHOOK_URL: ${SPARKFLOW_NOTIFY_WEBHOOK_URL:-}
+      SPARKFLOW_BARK_BASE_URL: ${SPARKFLOW_BARK_BASE_URL:-}
+      SPARKFLOW_BARK_DEVICE_KEY: ${SPARKFLOW_BARK_DEVICE_KEY:-}
+    ports:
+      - "${SPARKFLOW_BIND_ADDRESS:-127.0.0.1}:${SPARKFLOW_WEB_PORT:-8787}:8787"
+    volumes:
+      - ./config.json:/app/config.json:ro
+      - ./data:/app/data
+      - ./logs:/app/logs
+    command: python main.py --web --host 0.0.0.0 --port 8787
+
+  # 调度器：在发送窗口内按配置分发任务，一次性退出由 restart 策略或外部 cron 控制
+  scheduler:
+    image: sparkflow-nas:local
+    container_name: sparkflow-scheduler
+    restart: unless-stopped
+    depends_on:
+      - web
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      SPARKFLOW_CONFIG_FILE: /app/config.json
+      SPARKFLOW_STATE_FILE: /app/data/state.db
+      SPARKFLOW_STORAGE_KEY_FILE: ${SPARKFLOW_STORAGE_KEY_FILE:-}
+      SPARKFLOW_WEBHOOK_URL: ${SPARKFLOW_WEBHOOK_URL:-}
+      SPARKFLOW_SCRIPT_CMD: ${SPARKFLOW_SCRIPT_CMD:-}
+      SPARKFLOW_NOTIFY_WEBHOOK_URL: ${SPARKFLOW_NOTIFY_WEBHOOK_URL:-}
+      SPARKFLOW_BARK_BASE_URL: ${SPARKFLOW_BARK_BASE_URL:-}
+      SPARKFLOW_BARK_DEVICE_KEY: ${SPARKFLOW_BARK_DEVICE_KEY:-}
+    volumes:
+      - ./config.json:/app/config.json:ro
+      - ./data:/app/data
+      - ./logs:/app/logs
+    command: python scripts/cron_runner.py --loop
+
+  # 手动/一次性任务：docker compose run --rm task python main.py --doTask
+  task:
+    image: sparkflow-nas:local
+    profiles: ["cli"]
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      SPARKFLOW_CONFIG_FILE: /app/config.json
+      SPARKFLOW_STATE_FILE: /app/data/state.db
+    volumes:
+      - ./config.json:/app/config.json:ro
+      - ./data:/app/data
+      - ./logs:/app/logs

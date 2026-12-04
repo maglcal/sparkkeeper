@@ -1,0 +1,30 @@
+services:
+  sparkkeeper:
+    # 飞牛不现场构建镜像，此处必须是已推送到公共仓库的真实引用
+    image: crpi-jrlxnpgdofwh5fht.cn-chengdu.personal.cr.aliyuncs.com/maglcal/sparkkeeper:v0.2.0-dev24
+    container_name: sparkkeeper
+    restart: unless-stopped
+    # /dev/shm 是 tmpfs，占用的是宿主机内存。4G 机器给 512MB 太重，
+    # 而且 Chromium 已带 --disable-dev-shm-usage 会走 /tmp，256MB 足够兜底。
+    shm_size: 256mb
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      SPARKFLOW_UI_TOKEN: ${SPARKFLOW_UI_TOKEN:-}
+      SPARKFLOW_CONFIG_DIR: /app/etc
+      SPARKFLOW_STATE_FILE: /app/var/state.db
+      SPARKFLOW_LOG_DIR: /app/var/logs
+      # 登录态与浏览器 profile 必须落在持久卷上，否则容器重建要重新扫码
+      SPARKFLOW_PROFILE_ROOT: /app/var/douyin
+      SPARKFLOW_QR_DIR: /app/var/douyin-qr
+      SPARKFLOW_WEBHOOK_URL: ${SPARKFLOW_WEBHOOK_URL:-}
+      SPARKFLOW_SCRIPT_CMD: ${SPARKFLOW_SCRIPT_CMD:-}
+      SPARKFLOW_NOTIFY_WEBHOOK_URL: ${SPARKFLOW_NOTIFY_WEBHOOK_URL:-}
+      SPARKFLOW_BARK_BASE_URL: ${SPARKFLOW_BARK_BASE_URL:-}
+      SPARKFLOW_BARK_DEVICE_KEY: ${SPARKFLOW_BARK_DEVICE_KEY:-}
+    ports:
+      - "8787:8787"
+    volumes:
+      # 飞牛 data-share 托管的持久化目录，升级不丢配置与状态
+      - /var/apps/sparkkeeper/shares/sparkkeeper/etc:/app/etc
+      - /var/apps/sparkkeeper/shares/sparkkeeper/data:/app/var
+    command: sh /app/scripts/serve_all.sh

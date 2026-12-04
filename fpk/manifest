@@ -1,0 +1,19 @@
+appname               = sparkkeeper
+version               = 0.2.0-5
+display_name          = 火花管家
+desc                  = 每天定时替你给指定好友发一条消息，维持抖音连续互动天数（火花）。支持扫码登录（含二次验证）、按昵称定位会话、发送后回读火花状态；每天一个时间点自动发一条，防重复记录、Bark / Webhook 通知与网页控制台。
+platform              = x86
+source                = thirdparty
+maintainer            = 许诺
+distributor           = 许诺
+
+os_min_version        = 1.2.0
+
+desktop_uidir         = ui
+desktop_applaunchname = sparkkeeper.Application
+
+service_port          = 8787
+ctl_stop              = true
+checkport             = true
+disable_authorization_path = true
+changelog             = 0.2.0-5 大幅降低内存占用，适配 4G 小主机：同一台 4G 机器实测抓取峰值从 1616MB 降到 1071MB、耗时 63 秒降到 33 秒。关闭虚拟屏下无用的 GPU/软件渲染并内联 GPU 进程，抓取时拦截图片/字体/第三方 iframe，限制渲染进程与 V8 堆，视口降至 1280×800，共享内存降至 256MB，浏览器并发默认 1；查询登录态改为只读 Cookie 数据库，不再为此启动浏览器。

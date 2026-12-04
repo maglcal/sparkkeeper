@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "appName": "sparkflow-nas",
+  "timezone": "Asia/Shanghai",
+  "dispatch": {
+    "enabled": true,
+    "window": { "startHour": 10, "endHour": 18, "intervalMinutes": 20 },
+    "jitter": {
+      "accountStartMinSeconds": 5,
+      "accountStartMaxSeconds": 30,
+      "targetMinSeconds": 10,
+      "targetMaxSeconds": 60
+    },
+    "shuffleTargets": true,
+    "maxAttemptsPerDay": 2
+  },
+  "patrol": { "enabled": true, "offsetMinutesBeforeWindow": 30 },
+  "accounts": [
+    {
+      "id": "demo-account",
+      "label": "示例账号",
+      "enabled": true,
+      "worker": "noop",
+      "targets": ["demo-target-1", "demo-target-2"]
+    }
+  ],
+  "targets": [
+    { "id": "demo-target-1", "label": "示例目标 A", "enabled": true, "payload": { "text": "hello" } },
+    { "id": "demo-target-2", "label": "示例目标 B", "enabled": true, "payload": { "text": "world" } }
+  ],
+  "workers": {
+    "noop": { "enabled": true },
+    "webhook": { "enabled": false, "urlEnv": "SPARKFLOW_WEBHOOK_URL" },
+    "script": { "enabled": false, "commandEnv": "SPARKFLOW_SCRIPT_CMD" }
+  },
+  "notifications": {
+    "enabled": false,
+    "channels": {
+      "bark": {
+        "enabled": false,
+        "baseUrlEnv": "SPARKFLOW_BARK_BASE_URL",
+        "deviceKeyEnv": "SPARKFLOW_BARK_DEVICE_KEY",
+        "group": "sparkflow",
+        "level": "active"
+      },
+      "webhook": { "enabled": false, "urlEnv": "SPARKFLOW_NOTIFY_WEBHOOK_URL" }
+    },
+    "events": ["task.failed", "patrol.failed", "task.completed", "daily.summary"],
+    "dailySummaryHour": 21
+  },
+  "storage": {
+    "stateFileEnv": "SPARKFLOW_STATE_FILE",
+    "keyFileEnv": "SPARKFLOW_STORAGE_KEY_FILE"
+  }
+}

@@ -1,0 +1,274 @@
+"""持久化浏览器会话：每个抖音账号一个独立的 profile 目录。
+
+登录态保存在 profile 里（Cookie + localStorage），所以只要扫码一次，之后
+cron 每次起进程都能直接复用，不需要重复登录。
+"""
+from __future__ import annotations
+
+import os
+import threading
+from contextlib import contextmanager
+from pathlib import Path
+
+from core.douyin.display import ensure_display
+from utils.logging import get_logger
+
+log = get_logger("douyin.session")
+
+# 默认落在 /app/var 下：compose 只把 /app/var 挂成持久卷，
+# 放 /app/data 的话容器一重建登录态就没了。
+DEFAULT_PROFILE_ROOT = os.getenv("SPARKFLOW_PROFILE_ROOT", "/app/var/douyin")
+# 私信浮层是固定宽度布局（会话列表 + 对话区，合计约 760px），
+# 1440x900 纯属浪费：视口越大，Chromium 合成的图层位图越大。
+# 小内存主机（4G）上降到 1280x800，Xvfb 同步改小。
+VIEWPORT = {"width": 1280, "height": 800}
+
+# 抓取火花 / 发消息只读文字，不需要图片。图片拦截在 client.block_resources
+# 里做（必须与视频拦截在同一个 page 级 handler，否则会被 Playwright
+# 的"页面路由优先"规则吃掉）。这里的默认值由调用方读取。
+BLOCK_IMAGES_ENV = "SPARKFLOW_BLOCK_IMAGES"
+
+# 只有这几个 cookie 才算真的登录了。
+# passport_csrf_token 之类在未登录时同样存在，拿它当标志会误判成"已登录"。
+SESSION_COOKIE_NAMES = ("sessionid", "sessionid_ss", "sid_tt")
+
+# 同一个 profile 目录不允许两个 Chromium 同时打开（Playwright 会直接崩）。
+# 调度器、控制台扫码、状态查询可能并发，这里按账号串行化。
+_LOCKS: dict[str, threading.Lock] = {}
+_LOCKS_GUARD = threading.Lock()
+LOCK_WAIT_SECONDS = 180
+
+# 全局浏览器并发上限。4G 主机上两个 Chromium 同时跑基本必 OOM，
+# 所以默认只允许 1 个：多账号/多任务会排队，宁慢不崩。
+# 内存宽裕的机器可用 SPARKFLOW_BROWSER_CONCURRENCY 调大。
+BROWSER_CONCURRENCY = max(1, int(os.getenv("SPARKFLOW_BROWSER_CONCURRENCY", "1") or "1"))
+BROWSER_SLOT_WAIT_SECONDS = float(os.getenv("SPARKFLOW_BROWSER_WAIT_SECONDS", "600"))
+_BROWSER_SLOTS = threading.BoundedSemaphore(BROWSER_CONCURRENCY)
+
+
+@contextmanager
+def account_lock(account_id: str, *, wait: float | None = None):
+    """按账号串行化浏览器使用。
+
+    wait=None 用默认等待；wait=0 表示立刻尝试、拿不到就抛（供只读检查用，
+    避免"扫码进行中"把状态接口一起拖住）。
+    """
+    with _LOCKS_GUARD:
+        lock = _LOCKS.setdefault(account_id, threading.Lock())
+    timeout = LOCK_WAIT_SECONDS if wait is None else wait
+    if not lock.acquire(timeout=timeout):
+        raise RuntimeError(f"账号 {account_id} 的浏览器忙了 {timeout:.0f} 秒还没释放")
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def profile_dir(account_id: str) -> Path:
+    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in account_id)
+    p = Path(DEFAULT_PROFILE_ROOT) / safe
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def profile_ready(account_id: str) -> bool:
+    """profile 里是否已经有内容（大致等价于"扫过码"）。"""
+    p = Path(DEFAULT_PROFILE_ROOT) / account_id
+    if not p.exists():
+        return False
+    return any(p.iterdir())
+
+
+# Chromium 上次非正常退出（容器重启 / 被 kill）会在 profile 里留下 Singleton 锁，
+# 下次启动直接报 "Chromium is already running / profile appears to be in use"，
+# 浏览器起不来、二维码空白。程序内 account_lock 已保证本进程串行，容器又是单实例，
+# 所以在启动失败兜底时清掉这些锁文件是安全的。
+_PROFILE_LOCK_FILES = ("SingletonLock", "SingletonSocket", "SingletonCookie")
+_PROFILE_LOCK_ERRORS = (
+    "already running", "profile appears to be in use", "profile_lock",
+    "singleton", "locked the profile", "profile in use", "target closed",
+)
+
+
+def _clear_profile_lock(path: Path) -> int:
+    """删除 profile 目录里的 Singleton 锁文件，返回删掉的个数。"""
+    removed = 0
+    for name in _PROFILE_LOCK_FILES:
+        f = path / name
+        try:
+            if f.exists() or f.is_symlink():
+                f.unlink()
+                removed += 1
+                log.info("清理 profile 锁文件 %s", f)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("清理 %s 失败：%s", f, exc)
+    return removed
+
+
+def has_session_cookie(ctx) -> bool:
+    """profile 里是否已有真正的登录 cookie。"""
+    try:
+        names = {c.get("name") for c in ctx.cookies()}
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(set(SESSION_COOKIE_NAMES) & names)
+
+
+def has_session_cookie_on_disk(account_id: str) -> bool | None:
+    """不启动浏览器，直接读 profile 里的 Cookies 数据库判断登录态。
+
+    为什么需要：控制台查一次"是否已登录"就要起一个完整 Chromium，
+    在 4G 机器上是纯粹的浪费（几百 MB 内存、几十秒）。Cookie 名是明文，
+    直接只读 SQLite 判断即可，毫秒级、零内存开销。
+
+    返回 True/False；数据库不存在或读不了（比如正被浏览器占用）返回 None，
+    调用方据此回退到"起浏览器确认"。
+    """
+    import sqlite3
+
+    base = profile_dir(account_id)
+    candidates = (
+        base / "Default" / "Network" / "Cookies",  # 新版 Chromium
+        base / "Default" / "Cookies",              # 旧版
+    )
+    db = next((p for p in candidates if p.exists()), None)
+    if db is None:
+        return False
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.0)
+        try:
+            names = {row[0] for row in con.execute("SELECT name FROM cookies")}
+        finally:
+            con.close()
+    except Exception:  # noqa: BLE001
+        return None
+    if not names:
+        # 表读到了但一条都没有：可能刚被清空，按未登录处理
+        return False
+    return bool(set(SESSION_COOKIE_NAMES) & names)
+
+
+@contextmanager
+def open_browser(
+    account_id: str,
+    *,
+    headless: bool = False,
+    timeout_ms: int = 30000,
+    wait: float | None = None,
+):
+    """打开持久化浏览器上下文。退出时确保落盘并关闭。
+
+    headless 默认 False：抖音登录页有字节的安全 SDK 做环境检测
+    （uc-secure-tool-detect / uc-secure-plugin-detect），无头模式下二维码不下发，
+    页面只剩一个空框。容器里靠 Xvfb 提供虚拟显示，不要打开无头模式。
+    """
+    from playwright.sync_api import sync_playwright
+
+    if not headless:
+        # 没有可用显示时 Chromium 会直接报 "Missing X server or $DISPLAY"，
+        # 这里先把虚拟屏备好；serve_all.sh 已起过则直接复用。
+        ensure_display()
+
+    path = profile_dir(account_id)
+    log.info("启动浏览器 profile=%s headless=%s display=%s",
+             path, headless, os.environ.get("DISPLAY"))
+
+    # 全局并发闸门：4G 主机上同时两个 Chromium 必挂，默认只放一个进来。
+    # wait=0（只读检查）不排队，拿不到直接抛，由调用方当作"查不了"。
+    if wait == 0:
+        if not _BROWSER_SLOTS.acquire(blocking=False):
+            raise RuntimeError("浏览器并发已满，只读检查跳过（wait=0）")
+    else:
+        if not _BROWSER_SLOTS.acquire(timeout=BROWSER_SLOT_WAIT_SECONDS):
+            raise RuntimeError(
+                f"等待浏览器空闲超过 {BROWSER_SLOT_WAIT_SECONDS:.0f} 秒"
+                f"（并发上限 {BROWSER_CONCURRENCY}）"
+            )
+
+    try:
+        with account_lock(account_id, wait=wait), sync_playwright() as p:
+            kwargs = dict(
+                user_data_dir=str(path),
+                headless=headless,
+                viewport=VIEWPORT,
+                locale="zh-CN",
+                timezone_id="Asia/Shanghai",
+                # 不覆盖 UA：用 chromium 自带版本更自然，写死旧版本号反而像伪装。
+                # 也不加任何隐藏自动化特征的开关——那属于规避检测，不做。
+                args=[
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",  # 容器 /dev/shm 通常只有 64MB
+                    "--window-position=20,20",
+                    # ---- 小内存（4G）主机专项 ----
+                    # 实测（2026-12-04）：只加 --disable-gpu 仍会留下 123MB 的 GPU 进程，
+                    # 必须连软件光栅化一起关掉，Xvfb 下纯 CPU 合成完全够用。
+                    "--disable-gpu",
+                    "--disable-software-rasterizer",
+                    "--disable-gpu-compositing",
+                    "--disable-accelerated-2d-canvas",
+                    "--disable-accelerated-video-decode",
+                    # GPU 逻辑并入浏览器进程：实测独立 gpu-process 占 127MB，
+                    # 而我们只是做软件合成，没必要为它单开一个进程。
+                    "--in-process-gpu",
+                    # 抖音页面用不到的浏览器常驻服务和后台任务
+                    "--disable-extensions",
+                    "--disable-sync",
+                    "--disable-background-networking",
+                    "--disable-component-update",
+                    "--disable-domain-reliability",
+                    "--disable-client-side-phishing-detection",
+                    "--disable-breakpad",
+                    "--disable-crash-reporter",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--metrics-recording-only",
+                    "--mute-audio",
+                    # 删掉多余的 zygote / 渲染进程，限制 V8 堆
+                    "--no-zygote",
+                    "--renderer-process-limit=2",
+                    "--js-flags=--max-old-space-size=448",
+                    # 默认磁盘缓存 300MB+，落在持久卷上纯属浪费空间
+                    "--disk-cache-size=67108864",
+                    "--media-cache-size=8388608",
+                    # 音频服务进程内化（独立 AudioService 实测 88MB）、关掉无 GPU 时无用的特性
+                    "--disable-features=Translate,BackForwardCache,MediaRouter,"
+                    "OptimizationHints,CalculateNativeWinOcclusion,"
+                    "InterestFeedContentSuggestions,AcceptCHFrame,"
+                    "AudioServiceOutOfProcess,Vulkan,UseChromeOSDirectVideoDecoder,"
+                    "HardwareMediaKeyHandling,GlobalMediaControls",
+                ],
+            )
+            try:
+                ctx = p.chromium.launch_persistent_context(**kwargs)
+            except Exception as exc:  # noqa: BLE001
+                msg = str(exc)
+                # 1) Chromium profile 锁残留（上次异常退出）：清 Singleton 文件后重试。
+                #    携程账号实测报错 "Chromium is already running / profile appears to
+                #    be in use by another Chromium process"，二维码因此是空白的。
+                if any(k in msg.lower() for k in _PROFILE_LOCK_ERRORS):
+                    n = _clear_profile_lock(path)
+                    if n:
+                        log.warning("浏览器因 profile 锁起不来（%s），已清理 %d 个锁文件后重试",
+                                    msg.splitlines()[0][:120], n)
+                        ctx = p.chromium.launch_persistent_context(**kwargs)
+                    else:
+                        raise
+                # 2) 显示层出问题（僵尸 socket / Xvfb 被回收）：强清 + 重启虚拟显示重试。
+                elif not headless and "Missing X server" in msg:
+                    log.warning("浏览器起不来（%s），重启虚拟显示后重试", msg.splitlines()[0][:120])
+                    ensure_display(force=True)
+                    ctx = p.chromium.launch_persistent_context(**kwargs)
+                else:
+                    raise
+
+            ctx.set_default_timeout(timeout_ms)
+
+            try:
+                yield ctx
+            finally:
+                try:
+                    ctx.close()
+                except Exception:  # 关闭失败不应影响已经拿到的结果
+                    log.warning("浏览器关闭异常", exc_info=True)
+    finally:
+        _BROWSER_SLOTS.release()

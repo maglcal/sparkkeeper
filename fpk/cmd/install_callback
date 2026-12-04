@@ -1,0 +1,9 @@
+#!/bin/bash
+
+### 安装后初始化持久化目录。容器首次启动会自行复制默认配置，
+### 这里只保证目录存在且可写，避免挂载点属主问题。
+
+SHARE_ROOT="${TRIM_APPDEST}/shares/sparkkeeper"
+mkdir -p "$SHARE_ROOT/etc" "$SHARE_ROOT/data" 2>/dev/null || true
+
+exit 0

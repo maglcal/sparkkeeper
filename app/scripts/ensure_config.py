@@ -1,0 +1,164 @@
+"""容器启动时校正配置：把旧版遗留配置升级成当前结构。
+
+飞牛的 etc 目录是 bind mount，镜像里的默认配置只会在「文件不存在」时被复制。
+老版本装过一次之后，那个 config.json 会一直留着，新版本读到的仍是旧数据
+（demo-account / worker=noop / dispatch.window），页面表现为「配置里没有
+抖音账号」，扫码登录与刷新火花状态两个按钮全灰（2026-12-04 现场）。
+
+这里做四件保守的事，全部先改内存、校验通过后才备份并落盘：
+1. 补齐被账号引用的 worker 定义（缺定义会被 _validate 拒绝启动）；
+2. 清理账号里指向已不存在 target 的引用；
+3. 没有任何 worker=douyin 的账号时，追加一个 douyin-main；
+4. dispatch 的旧 window 归一为 dailyTime + maxAttemptsPerDay=1。
+
+只在真的需要改时才写盘，避免每次启动都把文件改脏。
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, "/app")
+
+EXAMPLE = Path("/app/config.example.json")
+
+
+def _backup(p: Path) -> Path:
+    bak = p.with_name(p.name + ".bak-" + time.strftime("%Y%m%d%H%M%S"))
+    shutil.copy(p, bak)
+    return bak
+
+
+def _write(p: Path, data: dict) -> None:
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def main() -> int:
+    cfg = Path(os.getenv("SPARKFLOW_CONFIG_FILE", "/app/etc/config.json"))
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+
+    if not cfg.exists():
+        if EXAMPLE.exists():
+            shutil.copy(EXAMPLE, cfg)
+            print(f"[ensure_config] 首次启动，已复制默认配置到 {cfg}", flush=True)
+        else:
+            print(f"[ensure_config] 缺少默认配置模板 {EXAMPLE}", flush=True)
+        return 0
+
+    try:
+        data = json.loads(cfg.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("根节点不是对象")
+    except Exception as exc:  # noqa: BLE001
+        bak = _backup(cfg)
+        if EXAMPLE.exists():
+            shutil.copy(EXAMPLE, cfg)
+            print(f"[ensure_config] 配置损坏（{exc}），已备份到 {bak} 并重置为默认", flush=True)
+        return 0
+
+    changed = False
+    notes: list[str] = []
+
+    # 1) worker 定义补齐
+    workers = data.get("workers")
+    if not isinstance(workers, dict):
+        workers = data["workers"] = {}
+        changed = True
+    for acc in data.get("accounts") or []:
+        if not isinstance(acc, dict):
+            continue
+        w = acc.get("worker") or "noop"
+        if w not in workers:
+            workers[w] = {"enabled": True}
+            changed = True
+            notes.append(f"补 worker 定义 {w}")
+    if "douyin" not in workers:
+        workers["douyin"] = {"enabled": True, "messages": ["在"]}
+        changed = True
+        notes.append("补 worker 定义 douyin")
+
+    # 2) 清理失效的 target 引用
+    targets = data.get("targets")
+    if not isinstance(targets, list):
+        targets = data["targets"] = []
+        changed = True
+    known = {t.get("id") for t in targets if isinstance(t, dict)}
+    for acc in data.get("accounts") or []:
+        if not isinstance(acc, dict):
+            continue
+        old = acc.get("targets") or []
+        kept = [t for t in old if t in known]
+        if kept != old:
+            acc["targets"] = kept
+            changed = True
+
+    # 3) 没有抖音账号就补一个（旧配置只有 demo-account 正是这种情况）
+    accs = data.get("accounts")
+    if not isinstance(accs, list):
+        accs = data["accounts"] = []
+        changed = True
+    if not any(isinstance(a, dict) and a.get("worker") == "douyin" for a in accs):
+        used = {a.get("id") for a in accs if isinstance(a, dict)}
+        aid, n = "douyin-main", 2
+        while aid in used:
+            aid, n = f"douyin-main-{n}", n + 1
+        accs.append(
+            {
+                "id": aid,
+                "label": "抖音主号",
+                "enabled": True,
+                "worker": "douyin",
+                "targets": [],
+            }
+        )
+        changed = True
+        notes.append(f"新增抖音账号 {aid}")
+
+    # 4) dispatch 归一：一天一条
+    dispatch = data.get("dispatch")
+    if not isinstance(dispatch, dict):
+        dispatch = data["dispatch"] = {}
+        changed = True
+    if "window" in dispatch:
+        dispatch.pop("window", None)
+        changed = True
+        notes.append("旧时间窗转 dailyTime")
+    if not isinstance(dispatch.get("dailyTime"), str):
+        dispatch["dailyTime"] = "09:00"
+        changed = True
+    if dispatch.get("maxAttemptsPerDay") != 1:
+        dispatch["maxAttemptsPerDay"] = 1
+        changed = True
+    patrol = data.get("patrol")
+    if isinstance(patrol, dict) and "offsetMinutesBeforeWindow" in patrol:
+        patrol.pop("offsetMinutesBeforeWindow", None)
+        changed = True
+
+    if not changed:
+        print("[ensure_config] 配置结构正常，无需迁移", flush=True)
+        return 0
+
+    # 落盘前先跑项目自己的校验，不合法就保持原文件不动
+    try:
+        from core.config import _validate
+
+        _validate(data)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[ensure_config] 迁移结果不合法，保持原配置：{exc}", flush=True)
+        return 0
+
+    bak = _backup(cfg)
+    _write(cfg, data)
+    detail = "；".join(notes) if notes else "字段归一"
+    print(f"[ensure_config] 已迁移旧配置（备份 {bak}）：{detail}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

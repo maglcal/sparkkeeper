@@ -1,0 +1,40 @@
+#!/bin/bash
+
+FILE_PATH="${TRIM_APPDEST}/docker/docker-compose.yaml"
+CONTAINER_NAME="sparkkeeper"
+
+is_docker_running () {
+    if [ ! -f "$FILE_PATH" ]; then
+        return 1
+    fi
+    docker inspect "$CONTAINER_NAME" >/dev/null 2>&1 || return 1
+    RUNNING=$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null)
+    [ "$RUNNING" = "true" ]
+}
+
+fail_user() {
+    # 用户可见错误写到平台提供的日志文件，简短可执行
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        echo "$1" > "$TRIM_TEMP_LOGFILE"
+    fi
+}
+
+case $1 in
+start)
+    # Docker 应用由 appcenter 依据 compose 拉起，脚本无需 docker run
+    exit 0
+    ;;
+stop)
+    exit 0
+    ;;
+status)
+    if is_docker_running; then
+        exit 0
+    fi
+    fail_user "火花管家容器未运行，请到应用详情查看日志。"
+    exit 3
+    ;;
+*)
+    exit 1
+    ;;
+esac

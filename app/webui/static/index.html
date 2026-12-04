@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>火花管家 · 控制台</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header>
+    <h1><span class="flame">🔥</span> 火花管家</h1>
+    <span class="tag">抖音火花托管</span>
+  </header>
+
+  <main>
+    <section id="status" class="card">加载中…</section>
+
+    <section class="card">
+      <h2>账号</h2>
+      <div class="row">
+        <select id="account"></select>
+        <button id="newAccount" class="ghost">+ 新建账号</button>
+        <button id="login">扫码登录</button>
+        <button id="streaks" class="ghost">刷新火花状态</button>
+        <span id="hint" class="hint"></span>
+      </div>
+      <p class="note">
+        登录态保存在容器内的账号目录，扫一次可长期复用；失效时重新扫码覆盖即可。
+      </p>
+    </section>
+
+    <section class="card" id="settingsCard">
+      <h2>自动续火花设置 <span class="sub">由哪个账号 · 给哪些人 · 什么时间 · 发什么内容</span></h2>
+      <div id="accountSummary" class="summary"></div>
+      <div id="settingsWarnings" class="warnings"></div>
+
+      <div class="setting-block">
+        <label class="switch-row">
+          <input type="checkbox" id="autoEnabled" />
+          <span>开启自动续火花</span>
+          <span class="sub">关闭后该账号不再自动发送，手动「立即执行一轮」不受影响</span>
+        </label>
+      </div>
+
+      <div class="setting-block">
+        <div class="block-title">执行时间 <span class="sub">每天一条消息即可点亮火花，无需重复发送</span></div>
+        <div class="row">
+          <label>每天 <input type="time" id="dailyTime" value="09:00" style="width:120px" /> 自动发送</label>
+        </div>
+        <p class="note">续火花的规则是每天互发一条消息即可保留。到点后自动给每位选中的好友各发一条；当天已发过不会重复，明天同一时间再来。首次启动会立即补发今天的一条。</p>
+      </div>
+
+      <div class="setting-block">
+        <div class="block-title">发送内容 <span class="sub">未单独设置的好友使用默认内容</span></div>
+        <div class="row">
+          <label>默认内容 <input type="text" id="defaultText" maxlength="60" style="width:220px" placeholder="在" /></label>
+          <button id="saveContent" class="ghost" style="padding:6px 12px">保存默认内容</button>
+        </div>
+        <p class="note">续火花只需发一条消息即可点亮，默认「在」。可在下方好友列表里给某个人单独设置内容。</p>
+      </div>
+
+      <div class="setting-block">
+        <div class="block-title">续火花对象 <span class="sub">从下方火花状态里勾选，或在这里管理已选好友</span></div>
+        <div id="targetEditor">
+          <div class="empty">加载中…</div>
+        </div>
+        <div class="row" style="margin-top:10px">
+          <button id="addTarget" class="ghost" style="padding:6px 12px">+ 手动添加好友</button>
+          <button id="saveSettings" style="padding:7px 16px">保存全部设置</button>
+        </div>
+        <p class="note" id="saveNote"></p>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>火花状态 <span class="sub">直接读页面上的标识，不是本地推算</span></h2>
+      <p class="note">勾选好友后会加入上面的「续火花对象」；改完记得点「保存全部设置」。</p>
+      <div class="row" style="margin-bottom:8px">
+        <button id="addChecked" class="ghost" style="padding:6px 12px">勾选加入续火花对象</button>
+        <span id="checkHint" class="hint"></span>
+      </div>
+      <table id="streakTable">
+        <thead><tr><th style="width:36px">选</th><th>好友 / 会话</th><th>连续天数</th><th>状态</th></tr></thead>
+        <tbody><tr><td colspan="4" class="empty">点「刷新火花状态」读取</td></tr></tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>执行</h2>
+      <div class="row">
+        <button id="run">立即执行一轮</button>
+        <label><input type="checkbox" id="force" /> 忽略时间点（当天已发也会再发一条）</label>
+        <span id="msg" class="hint"></span>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>最近记录</h2>
+      <table id="history">
+        <thead><tr><th>账号</th><th>目标</th><th>日期</th><th>状态</th><th>证据</th><th>详情</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+  </main>
+
+  <div id="qrModal" class="modal hidden">
+    <div class="modal-box">
+      <h3 id="qrTitle">用抖音 App 扫码登录</h3>
+      <div class="qr-wrap"><img id="qrImg" alt="登录二维码" /></div>
+      <div id="verifyPane" class="hidden">
+        <p class="note">账号开启了二次验证，请按下面的画面完成（画面是容器里的真实页面，约 2 秒刷新一次）</p>
+        <div class="screen-wrap"><img id="screenImg" alt="验证页面" /></div>
+        <p class="note" id="verifyHint">如果画面停在验证方式选择页、手机一直没收到短信，点下面的按钮让程序代点「短信验证码」；收到验证码后再填右边提交。</p>
+        <div class="code-row">
+          <button id="smsSend" class="ghost">发送短信验证码</button>
+          <input id="codeInput" type="tel" inputmode="numeric" maxlength="8" autocomplete="one-time-code" placeholder="短信验证码" />
+          <button id="codeSubmit">提交验证码</button>
+        </div>
+      </div>
+      <p id="qrState" class="note">正在唤起浏览器…</p>
+      <div class="row" style="justify-content: center;">
+        <button id="qrRestart" class="ghost">重新开始</button>
+        <button id="qrClose" class="ghost">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
