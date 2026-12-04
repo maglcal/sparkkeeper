@@ -330,6 +330,56 @@ def list_conversations(page) -> list[dict]:
     return out
 
 
+# 从会话项向上找真正可滚动的祖先容器，用 JS 直接改 scrollTop。
+# 抖音私信浮层是虚拟列表：DOM 里始终只有首屏十几项，靠容器滚动替换内容。
+# 旧版用 mouse.wheel + first.bounding_box() 定位鼠标落点，实测同一列表
+# 有时滚到 18 项、有时只有 10 项（鼠标没落在滚动容器上就纹丝不动），
+# 概率性漏掉列表深处的好友。JS 直接操作滚动容器不依赖鼠标坐标，稳定得多。
+_SCROLL_CONTAINER_JS = """(sel) => {
+    const el = document.querySelector(sel);
+    if (!el) return null;
+    let node = el.parentElement;
+    while (node) {
+        const st = getComputedStyle(node);
+        const canScroll = /(auto|scroll)/.test(st.overflowY)
+            && node.scrollHeight > node.clientHeight + 4;
+        if (canScroll) return node;
+        node = node.parentElement;
+    }
+    return null;
+}"""
+
+
+def _scroll_conversations(page, step: int = 400) -> bool:
+    """把会话列表向下滚动一屏。返回是否真的滚动了。"""
+    try:
+        moved = page.evaluate(
+            """([sel, step]) => {
+                const find = %s;
+                const c = find(sel);
+                if (!c) return -1;
+                const before = c.scrollTop;
+                c.scrollTop = before + step;
+                return c.scrollTop - before;
+            }""" % _SCROLL_CONTAINER_JS,
+            [CONV_ITEM, step],
+        )
+        if moved and moved > 0:
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    # 兜底：JS 找不到容器时退回滚轮（鼠标落在第一个会话项上）
+    try:
+        box = page.locator(CONV_ITEM).first.bounding_box()
+        if not box:
+            return False
+        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        page.mouse.wheel(0, step)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def collect_all_conversations(page, *, max_scrolls: int = 15, rounds: int = 3) -> list[dict]:
     """滚动会话列表抓全量好友（去重，按昵称）。
 
@@ -345,20 +395,14 @@ def collect_all_conversations(page, *, max_scrolls: int = 15, rounds: int = 3) -
                 seen[name] = item
         if len(seen) == last_new:
             stable += 1
-            if stable >= 2:
+            if stable >= 3:
                 break
         else:
             stable = 0
             last_new = len(seen)
-        try:
-            box = page.locator(CONV_ITEM).first.bounding_box()
-            if not box:
-                break
-            page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
-            page.mouse.wheel(0, 520)
-            page.wait_for_timeout(1000)
-        except Exception:  # noqa: BLE001
+        if not _scroll_conversations(page, 400):
             break
+        page.wait_for_timeout(900)
     return list(seen.values())
 
 
@@ -401,7 +445,7 @@ def find_conversation(page, friend_name: str, *, max_scrolls: int = 15):
         # 与 collect_all_conversations 相同的稳定判定：连续两轮无新增即到底
         if len(seen) == last_new:
             stable += 1
-            if stable >= 2:
+            if stable >= 3:
                 break
         else:
             stable = 0
@@ -410,15 +454,9 @@ def find_conversation(page, friend_name: str, *, max_scrolls: int = 15):
             "第 %d 轮未找到「%s」（可见 %d 项，累计 %d 项）",
             attempt + 1, friend_name, count, len(seen),
         )
-        try:
-            box = rows.first.bounding_box()
-            if not box:
-                break
-            page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
-            page.mouse.wheel(0, 520)
-            page.wait_for_timeout(1000)
-        except Exception:  # noqa: BLE001
+        if not _scroll_conversations(page, 400):
             break
+        page.wait_for_timeout(900)
     if len(fuzzy) == 1:
         row, name = fuzzy[0]
         log.info("精确匹配失败，「%s」唯一命中包含匹配「%s」，按它发送", friend_name, name)
