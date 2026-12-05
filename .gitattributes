@@ -1,0 +1,4 @@
+fpk/cmd/* text eol=lf
+fpk/wizard/* text eol=lf
+fpk/manifest text eol=lf
+*.sh text eol=lf
