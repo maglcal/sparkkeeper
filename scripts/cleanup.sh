@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 清理构建产物：本机 dist 旧 fpk + CT108 历史 dev 镜像 / 构建缓存 / 匿名卷。
+# 清理构建产物：本机 dist 旧 fpk + 构建机 历史 dev 镜像 / 构建缓存 / 匿名卷。
 #
 #   ./scripts/cleanup.sh                 # 只列清单，什么都不删（默认）
 #   ./scripts/cleanup.sh --apply        # 真正执行（会再列一次清单并等 5 秒）
@@ -26,7 +26,7 @@ if [ "${#OLD_FPK[@]}" -eq 0 ]; then echo "  （无）"; else
   printf '  %s\n' "${OLD_FPK[@]}"
 fi
 
-# ---------------------------------------------------------------- CT108 镜像
+# ---------------------------------------------------------------- 构建机 镜像
 info "读取 $REMOTE_HOST 上的镜像与缓存占用…"
 # 当前 compose 引用的 tag 永不清理（哪怕它序号不是最大）
 CURRENT_TAG="$(grep -E '^[[:space:]]*image:' "$ROOT/fpk/app/docker/docker-compose.yaml" \
@@ -47,11 +47,11 @@ OLD_IMG="$(echo "$SORTED" | awk -v keep="$KEEP_DEVS" -v cur="$CURRENT_DEV" -F'-d
     if (cur!="" && dev==cur) protected=1
     if (!protected) print $0
   }' | grep . || true)"
-echo "=== CT108 sparkkeeper dev 镜像（共 $(echo "$IMAGES" | grep -c . || echo 0) 个）==="
+echo "=== 构建机 sparkkeeper dev 镜像（共 $(echo "$IMAGES" | grep -c . || echo 0) 个）==="
 echo "$SORTED" | sed 's/^/  /'
 echo "--- 可清理的历史镜像（保留序号最大的 $KEEP 个 + 当前 $CURRENT_TAG）---"
 if [ -z "$OLD_IMG" ]; then echo "  （无）"; else echo "$OLD_IMG" | sed 's/^/  /'; fi
-echo "=== CT108 构建缓存 / 悬空镜像 / 匿名卷 ==="
+echo "=== 构建机 构建缓存 / 悬空镜像 / 匿名卷 ==="
 rsh "docker system df 2>/dev/null | sed -n '1,6p'; echo '--- dangling ---'; \
      docker images -f dangling=true --format '{{.ID}} {{.Size}}' | head -20" | sed 's/^/  /'
 

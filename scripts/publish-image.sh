@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 在装有 Docker 的 Linux 主机（如 CT108 / 飞牛 NAS）上构建并推送镜像到 Docker Hub。
+# 在装有 Docker 的 Linux 主机（如 构建机 / 飞牛 NAS）上构建并推送镜像到 Docker Hub。
 #
 #   NAMESPACE=你的dockerhub用户名 VERSION=0.1.0 ./scripts/publish-image.sh
 #   NAMESPACE=xxx VERSION=0.1.0 PUSH=0 ./scripts/publish-image.sh   # 只构建不推送

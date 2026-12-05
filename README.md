@@ -71,7 +71,7 @@ sparkflow-nas/
 │   ├── app/docker/docker-compose.yaml
 │   └── app/ui/images/icon_64.png / icon_256.png # 桌面格子图标（缺了桌面就空白）
 ├── scripts/
-│   ├── release.sh            # 一键出包：同步 CT108 → 构建 → 推送 → 签名打包 → 取回核对
+│   ├── release.sh            # 一键出包：同步构建机 → 构建 → 推送 → 签名打包 → 取回核对
 │   ├── build-fpk.sh          # 打包（含桌面图标校验 + 产物复查）
 │   ├── lock-requirements.sh  # 在 python:3.11-slim 里重新生成带 hash 的锁
 │   └── cleanup.sh            # 清理旧 dist 包 / 历史镜像 / 构建缓存（默认只列清单）
@@ -116,7 +116,7 @@ sh scripts/lock-requirements.sh
 ./scripts/cleanup.sh --apply
 ```
 
-`release.sh` 每个耗时步骤都在 CT108 后台起、写 `*.done` 记录退出码，本机用短连接轮询——避免构建期 ssh 长连接被重置导致任务中断。打包脚本会校验 `fpk/app/ui/images/` 的两个桌面图标存在且与根图标一致，并在产物 `app.tgz` 里复查一遍，缺一个就直接失败（0.2.0-35 曾因同步时排除 `*.png` 导致桌面图标空白）。
+`release.sh` 每个耗时步骤都在构建机后台起、写 `*.done` 记录退出码，本机用短连接轮询——避免构建期 ssh 长连接被重置导致任务中断。打包脚本会校验 `fpk/app/ui/images/` 的两个桌面图标存在且与根图标一致，并在产物 `app.tgz` 里复查一遍，缺一个就直接失败（0.2.0-35 曾因同步时排除 `*.png` 导致桌面图标空白）。
 
 **手动执行一轮**：页面点「立即执行一轮」后进入后台任务，可随时点「放弃本轮」停止后续目标（已发送的不回滚）。服务端默认 15 分钟超时（`SPARKFLOW_RUN_TIMEOUT_SECONDS`），即使浏览器动作卡死，轮询也会返回终态让界面脱离「执行中…」。
 

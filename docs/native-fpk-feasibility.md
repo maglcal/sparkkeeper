@@ -50,4 +50,3 @@
 ## 附：信息来源
 
 - 官方文档：developer.fnnas.com/docs/{core-concepts/framework, core-concepts/resource, core-concepts/privilege, core-concepts/environment-variables, cli/fnpack, guide}（2026-12-05 抓取）。
-- 项目实测数据：0.2.0 系列日志（CT108 4G 内存峰值、容器限额实测、镜像构成），见 `.workbuddy/memory/2026-12-03.md`、`2026-12-04.md`。

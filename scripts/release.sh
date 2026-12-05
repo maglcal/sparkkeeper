@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 一键出包：本机（Windows Git Bash）跑，远程 CT108 负责 build / push / fnpack 签名。
+# 一键出包：本机（Windows Git Bash）跑，远程构建机 负责 build / push / fnpack 签名。
 #
 #   VERSION=0.2.0-36 DEV=54 ./scripts/release.sh
 #   VERSION=0.2.0-36 DEV=54 SKIP_TESTS=1 ./scripts/release.sh   # 已跑过测试时
@@ -8,11 +8,11 @@
 # STEP 是「起点」，选中的步骤及其后所有步骤都会执行。
 #
 # 为什么要绕 nohup + *.done：
-#   CT108 的 ssh 在 docker build / push 期间会被重置（长连接必断），但远程进程
+#   构建机的 ssh 在 docker build / push 期间会被重置（长连接必断），但远程进程
 #   不会因此终止。所以每个耗时步骤都在远程后台起，写 xxx.done 记录退出码，
 #   本机用短连接轮询，断了重连即可，绝不把长时间任务挂在 ssh 会话里。
 #
-# 前置：ssh 别名 docker-server 已配好；CT108 上有 fnpack 且已导入有效证书；
+# 前置：ssh 别名 docker-server 已配好；构建机上有 fnpack 且已导入有效证书；
 #       已 docker login 到 ACR；本地已装 pytest（PYTHONPATH=app）。
 set -euo pipefail
 
@@ -55,7 +55,7 @@ else
   TAG="${IMG_PREFIX}:v${VERSION}"
 fi
 
-# 远程短连接（CT108 会 reset，命令要幂等、输出要短）
+# 远程短连接（构建机会 reset，命令要幂等、输出要短）
 rsh() { ssh -o ConnectTimeout=20 -o ServerAliveInterval=15 "$REMOTE_HOST" "$@" 2>&1; }
 
 # 轮询远程后台任务：读 *.done 的退出码，顺带把日志尾部带回来
@@ -80,7 +80,7 @@ wait_done() {
 
 remote_bg() {
   # remote_bg <name> <command>
-  # CT108 在发命令这条 ssh 上也可能 reset；nohup 进程往往已经起来了。
+  # 构建机在发命令这条 ssh 上也可能 reset；nohup 进程往往已经起来了。
   # 所以发命令失败不退出，改由后续 wait_done 轮询 *.done 判断是否真的没起来。
   local name="$1" cmd="$2" running
   # 若上一次运行已触发同名任务且仍在跑（有 log、无 done、日志 5 分钟内更新过），
@@ -170,7 +170,7 @@ fi
 
 # ---------------------------------------------------------------- 5. fnpack 签名打包
 if [ "$FROM" -le 4 ]; then
-  info "后台打包 fpk（签名证书在 CT108 上）"
+  info "后台打包 fpk（签名证书在构建机上）"
   rsh "cd $REMOTE_DIR && ~/fnpack cert status 2>&1 | head -6" | head -6 || true
   remote_bg pack "PATH=\$HOME:\$PATH TMPDIR=\$HOME/tmp ./scripts/build-fpk.sh"
   wait_done pack 600

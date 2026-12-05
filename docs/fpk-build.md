@@ -47,7 +47,7 @@ SIGN=0 ./scripts/build-fpk.sh       # 无签名调试包，不可上架
 
 ### 1. 构建并推送镜像
 
-飞牛不现场 build，镜像必须在可达的仓库里。用自带脚本构建 + 推送（在装有 Docker 的主机，如 CT108）：
+飞牛不现场 build，镜像必须在可达的仓库里。用自带脚本构建 + 推送（在装有 Docker 的主机，如任一装好 Docker 的 Linux 主机）：
 
 ```bash
 docker login                      # 先登录 Docker Hub
@@ -123,7 +123,7 @@ openssl rsa  -in developer.key -pubout -outform der | openssl dgst -sha256
 | Subject | `CN=fnOS Development: dev_e08595eb50 (4735263002), O=fnOS, OU=P1` |
 | 有效期 | 2026-12-03 → 2027-12-03 |
 | SHA256 指纹 | `03:8F:3E:32:F6:FC:A2:AA:9F:D8:8B:98:F7:60:18:A4:B1:78:3A:50:CC:E1:3C:93:95:EA:E9:38:FE:B5:7A:01` |
-| 私钥位置 | 仅 CT108：`~/.fnos-cert/developer.key`（权限 600），导入副本 `~/.config/fnpack/certificates/` |
+| 私钥位置 | 仅构建机持有，导入 `~/.config/fnpack/certificates/`（权限 600，不进 git、不进包） |
 
 > 旧证书（`0E:C2:…:EA:1A`，2026-12-02 签发）已注销，勿再使用。
 
@@ -189,6 +189,6 @@ SIGN=0 ./scripts/build-fpk.sh
 | 产物 | `dist/sparkkeeper_0.1.0_x86.fpk`（137KB，2026-12-03 改名「火花管家」+ 液体玻璃图标后重新打包） |
 | SHA256 | `a2bb34df2fded6bc4e0fcda20b8bdfe599e023a0c169399961088972daaf65f5` |
 | 包内证书指纹 | `03:8F:3E:…:7A:01`（dev_e08595eb50） |
-| 打包机 | CT108（10.0.0.9，Ubuntu，fnpack 1.3.3 linux-amd64） |
+| 打包机 | 任一 Ubuntu 主机（Docker + fnpack，证书已导入） |
 | 镜像 | `maglcal/sparkkeeper:v0.1.0`（公开，digest 与旧名 `maglcal/sparkflow-nas` 相同） |
 | 应用标识 | `sparkkeeper`，显示名「火花管家」，安装路径 `/var/apps/sparkkeeper` |
