@@ -3,6 +3,6 @@
     {
         "run-as": "package"
     },
-    "username": "docker-sparkkeeper",
-    "groupname": "docker-sparkkeeper"
+    "username": "SparkKeeper",
+    "groupname": "SparkKeeper"
 }
