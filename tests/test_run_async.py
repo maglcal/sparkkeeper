@@ -208,6 +208,8 @@ def test_scheduler_passes_gap_for_timed_run_and_zero_for_force():
 
     store = _SpyStore()
     sched = Scheduler(_sched_config(), store=store, locks=_SpyLocks())
+    # 与真实时钟解耦：否则凌晨跑测试时 dailyTime(09:00) 未到，定时分支直接跳过
+    sched.daily_time_reached = lambda: True
 
     sched.run(force=True)
     assert store.gaps == [0], "手动「立即执行」不该被失败间隔挡住"
