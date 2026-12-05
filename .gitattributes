@@ -6,3 +6,4 @@ fpk/** text eol=lf
 app/ui/config text eol=lf
 fpk/app/ui/config text eol=lf
 app/scripts/*.sh text eol=lf
+LICENSE text eol=lf
