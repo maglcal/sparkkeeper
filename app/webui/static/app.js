@@ -8,6 +8,8 @@ const state = {
   lastScreenUrl: null,
   loginToken: null,
   streakBusy: false,
+  streakStage: '',       // 抓取阶段：browser / im / scroll / done
+  streakStartedAt: 0,    // 服务端返回的任务开始时间（秒）
   settings: null,        // 当前账号的设置（GET /api/settings 结果）
   targetRows: [],        // 设置里的目标好友编辑行 [{friend, text}]
   streakRows: [],        // 最近一次抓取的好友列表（供勾选）
@@ -20,7 +22,10 @@ async function api(path, opts = {}) {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const msg = data.detail || data.detail === '' ? data.detail : (data.error || `HTTP ${res.status}`);
+    let msg = data.detail !== undefined && data.detail !== '' ? data.detail : (data.error || `HTTP ${res.status}`);
+    if (res.status === 401) {
+      msg = '未授权：控制台开启了访问令牌，请在地址后加 ?token=你的令牌 打开一次';
+    }
     const err = new Error(msg || `HTTP ${res.status}`);
     err.payload = data;
     throw err;
@@ -29,6 +34,68 @@ async function api(path, opts = {}) {
 }
 
 // ------------------------------------------------------------------ 状态
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+}
+
+// ------------------------------------------------------------------ 总览统计
+function todayStr() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+function updateOverviewAccounts(s) {
+  const n = s.accounts != null ? s.accounts : (s.accountList || []).length;
+  const el = $('#ovAccountsN'), sub = $('#ovAccountsSub');
+  if (!el) return;
+  el.textContent = n;
+  sub.textContent = `续火花对象 ${s.targets != null ? s.targets : '—'} 位`;
+}
+
+function updateOverviewTimer(s) {
+  const t = $('#ovTimerT'), sub = $('#ovTimerSub');
+  if (!t) return;
+  t.textContent = (s.dailyTime || '—');
+  sub.innerHTML = s.alive
+    ? '<span class="pill on">运行中</span>'
+    : '<span class="pill off">未运行</span>';
+}
+
+function updateOverviewToday(rows) {
+  const el = $('#ovTodayN'), sub = $('#ovTodaySub');
+  if (!el) return;
+  const day = todayStr();
+  const todays = (rows || []).filter((r) => r.day === day);
+  const sent = todays.filter((r) => r.status === 'sent' || r.status === 'needs_verification').length;
+  const failed = todays.filter((r) => r.status === 'failed').length;
+  el.textContent = sent;
+  sub.textContent = failed ? `失败 ${failed} · 记录 ${todays.length}` : `记录 ${todays.length}`;
+}
+
+function updateOverviewStreak(rows) {
+  const el = $('#ovStreakD'), sub = $('#ovStreakSub');
+  if (!el) return;
+  const list = (rows || []).filter((r) => r.days > 0);
+  if (!list.length) {
+    el.textContent = '—';
+    sub.textContent = (rows && rows.length) ? '暂无点亮的好友' : '点「刷新火花状态」读取';
+    return;
+  }
+  const top = list.reduce((a, b) => (b.days > a.days ? b : a));
+  el.textContent = top.days;
+  sub.textContent = `${top.name} · 共 ${list.length} 位点亮`;
+}
+
+async function loadTodayCount() {
+  try {
+    const rows = await api(`/api/history?day=${todayStr()}&limit=200`);
+    updateOverviewToday(rows);
+  } catch (e) { /* 总览统计失败不打扰主流程 */ }
+}
+
 async function loadStatus() {
   try {
     const s = await api('/api/status');
@@ -37,6 +104,7 @@ async function loadStatus() {
       ` · 账号 ${s.accounts} · 目标 ${s.targets}`;
     state.accounts = s.accountList || [];
     renderAccountPicker();
+    updateOverviewAccounts(s);
   } catch (e) {
     $('#status').textContent = '状态加载失败：' + e.message;
   }
@@ -54,6 +122,7 @@ async function loadSchedulerStatus() {
       ` · 每天 ${escapeHtml(s.dailyTime)} · 总闸${s.dispatchEnabled ? '开启' : '关闭'}` +
       ` · 最近心跳 ${escapeHtml(age)} · 最近执行 ${escapeHtml(lastRun)}` +
       (hb.lastError ? `<div class="warnings">⚠ ${escapeHtml(hb.lastError)}</div>` : '');
+    updateOverviewTimer(s);
   } catch (e) {
     $('#schedulerStatus').textContent = '定时器状态加载失败：' + e.message;
   }
@@ -63,15 +132,27 @@ function renderAccountPicker() {
   const sel = $('#account');
   const list = state.accounts.filter((a) => a.worker === 'douyin');
   if (!list.length) {
-    sel.innerHTML = '<option value="">（配置里没有抖音账号）</option>';
+    sel.innerHTML = '<option value="">（还没有账号）</option>';
     sel.disabled = true;
     $('#login').disabled = true;
     $('#streaks').disabled = true;
+    $('#streaks2').disabled = true;
+    // 新装默认零账号：给一句下一步该干什么，别让用户对着空下拉发呆
+    if (!$('#hint').textContent.trim()) {
+      $('#hint').textContent = '还没有账号，先点「新建账号」起个名字，再点「扫码登录」';
+    }
     return;
   }
   sel.disabled = false;
+  // 有账号时必须把扫码登录一并解锁：空列表分支会把 #login 置灰，若这里不复位，
+  // 用户删光账号再新建后按钮仍是灰的，只能刷新页面才能点（v0.2.0-29 修复）。
+  $('#login').disabled = false;
+  $('#streaks').disabled = false;
+  $('#streaks2').disabled = false;
+  // 账号名是用户输入（也可能来自旧配置），必须转义后再拼 HTML：
+  // 未转义时把 <img onerror> 当账号名就能在控制台里执行脚本（2026-12-05 实测）
   sel.innerHTML = list
-    .map((a) => `<option value="${a.id}">${a.label || a.id}（${a.id}）</option>`)
+    .map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.label || a.id)}（${escapeHtml(a.id)}）</option>`)
     .join('');
   // 切换账号时保留用户已选的那个；首次默认第一个
   if (!list.some((a) => a.id === state.current)) {
@@ -128,6 +209,7 @@ $('#account').addEventListener('change', (e) => {
   state.streakRows = [];
   $('#hint').textContent = '';
   $('#streakTable tbody').innerHTML = '<tr><td colspan="4" class="empty">点「刷新火花状态」读取</td></tr>';
+  spStop(true);
   loadSettings();
 });
 
@@ -218,7 +300,17 @@ function finishQr(text, ok) {
   state.qrTimer = null;
   $('#qrState').textContent = text;
   $('#hint').textContent = text;
-  if (ok) setTimeout(() => $('#qrModal').classList.add('hidden'), 1200);
+  if (ok) {
+    // 登录成功后自动刷新账号状态，别让用户手动 F5 才看到"已登录"。
+    // 稍等 1.2 秒：浏览器线程要把 cookie 落盘、关掉 context 后，
+    // /api/settings 读到的登录态才是最终值（登录弹窗此刻也一起收起）。
+    setTimeout(async () => {
+      $('#qrModal').classList.add('hidden');
+      await loadStatus();
+      await loadSettings();
+      $('#hint').textContent = text + '，状态已更新';
+    }, 1200);
+  }
 }
 
 $('#qrClose').addEventListener('click', () => {
@@ -359,26 +451,34 @@ function collectSettingsPayload() {
   };
 }
 
-async function saveAllSettings() {
+async function saveAllSettings(btnSel = '#saveSettings', noteSel = '#saveNote') {
   if (!state.current) return;
-  const btn = $('#saveSettings');
+  const btn = $(btnSel);
+  const note = $(noteSel);
   btn.disabled = true;
-  $('#saveNote').textContent = '保存中…';
+  note.textContent = '保存中…';
   try {
     const r = await api(`/api/settings/${encodeURIComponent(state.current)}`, {
       method: 'POST',
       body: JSON.stringify(collectSettingsPayload()),
     });
-    $('#saveNote').textContent = `✓ ${r.note}`;
+    // 先重载再写提示：loadSettings 会清空 #saveNote，顺序反了提示就看不见了
     await loadSettings();
+    // 总览四块各自独立加载：改完时间/好友后必须主动刷新，否则要等 30 秒轮询或手动 F5
+    loadStatus();
+    loadSchedulerStatus();
+    if (state.streakRows && state.streakRows.length) renderStreaks(state.streakRows);
+    note.textContent = `✓ ${r.note}`;
   } catch (e) {
-    $('#saveNote').textContent = '保存失败：' + e.message;
+    note.textContent = '保存失败：' + e.message;
   } finally {
     btn.disabled = false;
   }
 }
 
-$('#saveSettings').addEventListener('click', saveAllSettings);
+$('#saveSettings').addEventListener('click', () => saveAllSettings());
+// 火花状态页也要能保存：勾选加入后就在本页落盘，不必跳回设置页
+$('#saveSettings2').addEventListener('click', () => saveAllSettings('#saveSettings2', '#checkHint'));
 
 $('#addTarget').addEventListener('click', () => {
   const name = prompt('输入好友昵称（需与抖音会话列表里的名字完全一致）：');
@@ -469,57 +569,162 @@ $('#testNotify').addEventListener('click', async () => {
 });
 
 // ------------------------------------------------------------------ 火花状态
-$('#streaks').addEventListener('click', async () => {
+// 两个入口（账号管理页 / 火花状态页）共用一个刷新流程，按钮状态必须同步，
+// 否则可以同时点两次、起两个抓取任务。
+const streakButtons = () => [$('#streaks'), $('#streaks2')].filter(Boolean);
+function setStreakBusy(on) { streakButtons().forEach((b) => { b.disabled = on; }); }
+
+// ---- 抓取进度面板：阶段 + 进度条 + 已用时（用户看不到反馈会以为点击没生效）
+const SP_STEPS = ['browser', 'im', 'scroll', 'done'];
+const SP_PCT = { browser: 8, im: 34, scroll: 68, done: 100 };
+let spTimer = null;
+let spEnd = null;
+
+function spStageOf(job) {
+  if (job.stage) return job.stage;
+  // 兼容旧后端（只回 detail）：从文案里推断阶段
+  if (job.status === 'done') return 'done';
+  const d = job.detail || '';
+  if (d.indexOf('滚动') >= 0 || d.indexOf('已登录') >= 0) return 'scroll';
+  if (d.indexOf('私信') >= 0) return 'im';
+  return 'browser';
+}
+
+function spRender(stage, detail) {
+  const box = $('#streakProg');
+  if (!box) return;
+  box.hidden = false;
+  box.classList.toggle('is-done', stage === 'done');
+  const idx = Math.max(0, SP_STEPS.indexOf(stage));
+  $('#spSteps').querySelectorAll('li').forEach((li, i) => {
+    li.className = stage === 'done' ? 'done' : (i < idx ? 'done' : (i === idx ? 'now' : ''));
+  });
+  if (detail) $('#spNow').textContent = detail;
+  const fill = $('#spFill');
+  if (fill) fill.style.width = (SP_PCT[stage] || 8) + '%';
+  const mini = $('#streakMini');
+  if (mini) { mini.hidden = false; mini.textContent = detail || ''; }
+
+  // 总览的「最长火花」也要跟着动：在账号管理页点刷新时看不到火花页的进度面板，
+  // 总览一直停在「点刷新读取」，用户会以为刷新没生效（2026-12-05 反馈）
+  if (stage !== 'done') {
+    const d = $('#ovStreakD'), sub = $('#ovStreakSub');
+    if (d) {
+      d.textContent = '读取中';
+      if (sub) sub.textContent = detail || '正在读取火花…';
+    }
+  }
+}
+
+function spTick() {
+  if (!state.streakStartedAt) return;
+  const sec = Math.max(0, Math.round(Date.now() / 1000 - state.streakStartedAt));
+  const t = $('#spTime');
+  if (t) t.textContent = sec + ' 秒';
+  const mini = $('#streakMini');
+  if (mini && !mini.hidden) mini.textContent = ($('#spNow').textContent || '抓取中') + ' · ' + sec + ' 秒';
+  // 滚动抓取阶段服务端给不出细粒度进度，用时间缓推到 94%，避免进度条看着卡死
+  if (state.streakStage === 'scroll') {
+    const fill = $('#spFill');
+    if (fill) fill.style.width = Math.min(94, 68 + sec * 0.35).toFixed(1) + '%';
+  }
+}
+
+function spStop(hide) {
+  if (spTimer) { clearInterval(spTimer); spTimer = null; }
+  if (spEnd) { clearTimeout(spEnd); spEnd = null; }
+  state.streakStage = '';
+  state.streakStartedAt = 0;
+  if (hide) {
+    const box = $('#streakProg');
+    if (box) box.hidden = true;
+    const mini = $('#streakMini');
+    if (mini) { mini.hidden = true; mini.textContent = ''; }
+  }
+}
+
+async function startStreakRefresh() {
   if (!state.current || state.streakBusy) return;
   state.streakBusy = true;
-  const btn = $('#streaks');
-  btn.disabled = true;
+  setStreakBusy(true);
   const tbody = $('#streakTable tbody');
-  tbody.innerHTML = '<tr><td colspan="3" class="empty">正在启动抓取任务…</td></tr>';
+  tbody.innerHTML = '<tr><td colspan="4" class="empty">正在抓取，进度见上方</td></tr>';
 
-  const finish = () => { btn.disabled = false; state.streakBusy = false; };
+  spStop(true);
+  state.streakStage = 'browser';
+  state.streakStartedAt = Date.now() / 1000;
+  spRender('browser', '正在启动浏览器…');
+  spTick();
+  spTimer = setInterval(spTick, 1000);
+
+  const idle = () => { setStreakBusy(false); state.streakBusy = false; };
 
   try {
     // 异步启动：立即返回 jobId，避免长连接被网络层重置（Failed to fetch）
     const started = await api(`/api/douyin/streaks/${encodeURIComponent(state.current)}/start`, { method: 'POST' });
     const jobId = started.jobId;
+    if (started.startedAt) state.streakStartedAt = started.startedAt;
     const began = Date.now();
     const poll = async () => {
       try {
         const job = await api(`/api/douyin/streaks/job/${jobId}`);
+        if (job.startedAt) state.streakStartedAt = job.startedAt;
         if (job.status === 'done') {
-          renderStreaks(job.conversations || []);
-          finish();
+          const rows = job.conversations || [];
+          const sec = state.streakStartedAt
+            ? Math.max(1, Math.round(Date.now() / 1000 - state.streakStartedAt))
+            : 0;
+          renderStreaks(rows);
+          spRender('done', `读取完成，共 ${rows.length} 个会话`);
+          const t = $('#spTime');
+          if (t) t.textContent = sec ? `用时 ${sec} 秒` : '';
+          state.streakStage = 'done';
+          state.streakStartedAt = 0;
+          if (spTimer) { clearInterval(spTimer); spTimer = null; }
+          idle();
+          spEnd = setTimeout(() => spStop(true), 2600);
           return;
         }
         if (job.status === 'error') {
-          if (job.error === 'need_login') {
-            tbody.innerHTML = '<tr><td colspan="3" class="empty">账号还没登录，先点「扫码登录」</td></tr>';
+          const needLogin = job.error === 'need_login';
+          if (needLogin) {
+            tbody.innerHTML = '<tr><td colspan="4" class="empty">账号还没登录，先点「扫码登录」</td></tr>';
             $('#hint').textContent = '需要登录：' + (job.detail || '');
           } else {
-            tbody.innerHTML = `<tr><td colspan="3" class="empty">读取失败：${job.error || ''} ${job.detail || ''}</td></tr>`;
+            tbody.innerHTML = `<tr><td colspan="4" class="empty">读取失败：${escapeHtml(job.error || '')} ${escapeHtml(job.detail || '')}</td></tr>`;
           }
-          finish();
+          const ovD = $('#ovStreakD'), ovSub = $('#ovStreakSub');
+          if (ovD) {
+            ovD.textContent = '—';
+            if (ovSub) ovSub.textContent = needLogin ? '账号未登录，先扫码登录' : '读取失败，可看运行日志';
+          }
+          spStop(true);
+          idle();
           return;
         }
         if (Date.now() - began > 240000) {
-          tbody.innerHTML = '<tr><td colspan="3" class="empty">抓取超时（4 分钟），请稍后重试</td></tr>';
-          finish();
+          tbody.innerHTML = '<tr><td colspan="4" class="empty">抓取超时（4 分钟），请稍后重试</td></tr>';
+          spStop(true);
+          idle();
           return;
         }
-        tbody.innerHTML = `<tr><td colspan="3" class="empty">${job.detail || '正在抓取…'}（已用 ${Math.round((Date.now()-began)/1000)} 秒）</td></tr>`;
+        state.streakStage = spStageOf(job);
+        spRender(state.streakStage, job.detail || '正在抓取…');
       } catch (e) {
         // 单次轮询失败不中断，继续下一轮（网络抖动容错）
-        tbody.innerHTML = `<tr><td colspan="3" class="empty">查询进度中…（${e.message}）</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="4" class="empty">查询进度中…（${escapeHtml(e.message)}）</td></tr>`;
       }
       setTimeout(poll, 3000);
     };
     setTimeout(poll, 1500);
   } catch (e) {
-    tbody.innerHTML = `<tr><td colspan="3" class="empty">启动失败：${e.message}</td></tr>`;
-    finish();
+    tbody.innerHTML = `<tr><td colspan="4" class="empty">启动失败：${escapeHtml(e.message)}</td></tr>`;
+    spStop(true);
+    idle();
   }
-});
+}
+
+streakButtons().forEach((b) => b.addEventListener('click', startStreakRefresh));
 
 function renderStreaks(rows) {
   const tbody = $('#streakTable tbody');
@@ -543,6 +748,18 @@ function renderStreaks(rows) {
       </tr>`;
     })
     .join('');
+  updateOverviewStreak(state.streakRows);
+}
+
+// 页面刷新后恢复最近一次抓取结果：任务结果存在 Web 进程内存里，F5 不丢，
+// 以免刚看完的火花数一刷新又变回「点刷新读取」
+async function loadLastStreaks() {
+  try {
+    const r = await api('/api/douyin/streaks/last');
+    if (!r || !r.found) return;
+    if (r.accountId && state.current && r.accountId !== state.current) return;
+    renderStreaks(r.conversations || []);
+  } catch (e) { /* 没有历史结果时忽略，不影响主流程 */ }
 }
 
 $('#addChecked').addEventListener('click', () => {
@@ -562,32 +779,79 @@ $('#addChecked').addEventListener('click', () => {
   });
   renderTargetEditor();
   $('#checkHint').textContent = added
-    ? `已加入 ${added} 位好友，记得点「保存全部设置」`
+    ? `已加入 ${added} 位好友，点「保存全部设置」生效`
     : '所选好友都已在续火花列表里';
 });
 
-function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, (c) => ({
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
-  }[c]));
+// ------------------------------------------------------------------ 执行与记录
+// 当前正在轮询的任务 id（用于「放弃本轮」按钮）；没有则为 null。
+let activeRunJob = null;
+
+function setRunBusy(busy) {
+  $('#run').disabled = busy;
+  $('#runCancel').hidden = !busy;
 }
 
-// ------------------------------------------------------------------ 执行与记录
-$('#run').addEventListener('click', async () => {
-  const btn = $('#run');
+$('#runCancel').addEventListener('click', async () => {
+  const jobId = activeRunJob;
+  if (!jobId) return;
+  const btn = $('#runCancel');
   btn.disabled = true;
+  try {
+    await api(`/api/run/cancel/${encodeURIComponent(jobId)}`, { method: 'POST' });
+    $('#msg').textContent = '已请求停止：正在收尾，已发送的不回滚';
+  } catch (e) {
+    $('#msg').textContent = '停止请求失败：' + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('#run').addEventListener('click', async () => {
+  setRunBusy(true);
   $('#msg').textContent = '执行中…';
+  let jobId = null;
   try {
     const force = $('#force').checked;
-    const r = await api(`/api/run?force=${force}`, { method: 'POST' });
-    $('#msg').textContent = `完成：${r.outcomes
-      .map((o) => `${o.account_id} 发送${o.sent}/失败${o.failed}/待核验${o.uncertain}`)
-      .join('；')}`;
-    await loadHistory();
+    // 后端改成异步任务：立即返回 jobId，再由轮询拿结果。
+    // 同步等结果时长请求会被中间网络层掐断，用户只看到 Failed to fetch。
+    const started = await api(`/api/run?force=${force}`, { method: 'POST' });
+    jobId = started.jobId;
+    activeRunJob = jobId;
+    const began = Date.now();
+    for (;;) {
+      await new Promise((r) => setTimeout(r, 2000));
+      const job = await api(`/api/run/status/${encodeURIComponent(jobId)}`);
+      if (job.status === 'running') {
+        const sec = Math.round((Date.now() - began) / 1000);
+        $('#msg').textContent = `执行中… 已 ${sec} 秒（浏览器正在逐个发送，别关页面）`;
+        continue;
+      }
+      if (job.status === 'error') throw new Error(job.detail || '执行失败');
+      if (job.status === 'timeout') {
+        $('#msg').textContent = '执行超时，已停止后续目标；详情见「运行日志」';
+        await loadHistory();
+        break;
+      }
+      if (job.status === 'cancelled') {
+        $('#msg').textContent = '已停止本轮执行（已发送的不回滚）';
+        await loadHistory();
+        break;
+      }
+      const outcomes = job.outcomes || [];
+      $('#msg').textContent = outcomes.length
+        ? `完成：${outcomes
+          .map((o) => `${o.account_id} 发送${o.sent}/失败${o.failed}/待核验${o.uncertain}`)
+          .join('；')}`
+        : '完成：没有需要发送的目标';
+      await loadHistory();
+      break;
+    }
   } catch (e) {
     $('#msg').textContent = '执行失败：' + e.message;
   } finally {
-    btn.disabled = false;
+    activeRunJob = null;
+    setRunBusy(false);
   }
 });
 
@@ -598,8 +862,9 @@ async function loadHistory() {
     body.innerHTML = rows
       .map((r) => `<tr><td>${escapeHtml(r.account_id)}</td><td>${escapeHtml(r.target_id)}</td><td>${r.day}</td><td>${escapeHtml(r.status)}</td><td>${escapeHtml(r.evidence)}</td><td>${escapeHtml(r.detail || '')}</td></tr>`)
       .join('') || '<tr><td colspan="6" class="empty">暂无记录</td></tr>';
+    updateOverviewToday(rows);
   } catch (e) {
-    $('#history tbody').innerHTML = `<tr><td colspan="6" class="empty">加载失败：${e.message}</td></tr>`;
+    $('#history tbody').innerHTML = `<tr><td colspan="6" class="empty">加载失败：${escapeHtml(e.message)}</td></tr>`;
   }
 }
 
@@ -615,10 +880,91 @@ async function loadLogs() {
   }
 }
 
-loadStatus().then(() => loadSettings());
+// ------------------------------------------------------------------ 关于
+function openReward(sup) {
+  const m = $('#rewardModal');
+  if (!m) return;
+  $('#rewardTitle').textContent = sup.title || '赞赏作者';
+  $('#rewardText').textContent = sup.text || '';
+  $('#rewardHint').textContent = sup.hint || '';
+  $('#rewardImg').src = sup.image || '/static/reward.png';
+  m.classList.remove('hidden');
+}
+
+(function initReward() {
+  const m = $('#rewardModal');
+  if (!m) return;
+  $('#rewardClose').addEventListener('click', () => m.classList.add('hidden'));
+  m.addEventListener('click', (e) => { if (e.target === m) m.classList.add('hidden'); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !m.classList.contains('hidden')) m.classList.add('hidden');
+  });
+})();
+
+async function loadAbout() {
+  try {
+    const a = await api('/api/about');
+    const ver = a.version || '';
+    const sideVer = $('#sideVer');
+    if (sideVer && ver) sideVer.textContent = 'v' + ver;
+
+    $('#aboutName').textContent = a.name || '火花管家';
+    $('#aboutCode').textContent = a.code || 'SPARKKEEPER';
+    $('#aboutVer').textContent = ver ? 'v' + ver : '';
+    $('#aboutTag').textContent = a.tagline || '';
+    $('#aboutSum').textContent = a.summary || '';
+
+    $('#aboutSteps').innerHTML = (a.usage || [])
+      .map((s, i) => `<li><div class="as-n">${i + 1}</div><div class="as-body"><div class="as-t">${escapeHtml(s.title || '')}</div><div class="as-d">${escapeHtml(s.text || '')}</div></div></li>`)
+      .join('') || '<li class="empty">暂无使用说明</li>';
+
+    $('#aboutUpdates').innerHTML = (a.updates || [])
+      .map((u) => `<div class="au-row"><span class="au-ver">v${escapeHtml(u.version || '')}</span><div class="au-body"><div class="au-t">${escapeHtml(u.title || '')}</div><div class="au-d">${escapeHtml(u.text || '')}</div></div></div>`)
+      .join('') || '<div class="empty">暂无更新记录</div>';
+
+    const au = a.author || {};
+    const sign = $('#aboutSign');
+    // 引号与破折号改由 CSS 伪元素加（.sign-text::before 等），窄屏可省引号；
+    // 破折号+作者名独立成行靠右（0.2.0-37）。名字为空时整行隐藏，不能只剩破折号。
+    sign.textContent = au.sign || '';
+    sign.hidden = !au.sign;
+    const an = $('#aboutAuthor');
+    an.textContent = au.name || '';
+    an.hidden = !au.name;
+
+    const notice = $('#aboutNotice');
+    notice.textContent = a.notice || '';
+    notice.hidden = !a.notice;
+
+    // 赞赏入口：后端确认有赞赏码才出现，避免点了空弹窗
+    const sup = a.support || {};
+    const thanks = $('#aboutThanks');
+    if (thanks) {
+      thanks.hidden = !sup.available;
+      if (sup.available) {
+        $('#thanksLead').textContent = sup.lead || '';
+        const btn = $('#rewardBtn');
+        btn.textContent = sup.entry || '赞赏作者';
+        btn.onclick = () => openReward(sup);
+      }
+    }
+  } catch (e) {
+    $('#aboutUpdates').innerHTML = `<div class="empty">关于信息加载失败：${escapeHtml(e.message)}</div>`;
+  }
+}
+
+loadStatus().then(() => { loadSettings(); loadLastStreaks(); });
 loadSchedulerStatus();
 loadNotifications();
+loadAbout();
 setInterval(loadSchedulerStatus, 30000);
 loadHistory();
 loadLogs();
 setInterval(loadLogs, 10000);
+
+// 切回总览时用内存里的最近结果重绘：抓取过程中用户可能在别的页面，
+// 总览不该因为「没在第 0 秒看到」就一直显示未读取
+document.addEventListener('view:change', (e) => {
+  if (!e.detail || e.detail.view !== 'overview') return;
+  if (state.streakRows && state.streakRows.length) updateOverviewStreak(state.streakRows);
+});

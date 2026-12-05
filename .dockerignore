@@ -8,9 +8,12 @@ docs/
 fpk/
 *.md
 config.json
+secrets.json
 .env
 .env.*
 **/__pycache__
 **/*.pyc
 **/*.pyo
 .DS_Store
+**/*.bak
+**/*.bak-glass

@@ -12,26 +12,12 @@
       "targetMaxSeconds": 60
     },
     "shuffleTargets": true,
-    "maxAttemptsPerDay": 1
+    "maxAttemptsPerDay": 3,
+    "retryGapMinutes": 20
   },
   "patrol": { "enabled": true },
-  "accounts": [
-    {
-      "id": "douyin-main",
-      "label": "抖音主号",
-      "enabled": false,
-      "worker": "douyin",
-      "targets": ["dy-friend-1"]
-    }
-  ],
-  "targets": [
-    {
-      "id": "dy-friend-1",
-      "label": "好友昵称（与控制台会话列表完全一致）",
-      "enabled": false,
-      "payload": { "friend": "好友昵称（与控制台会话列表完全一致）", "text": "在" }
-    }
-  ],
+  "accounts": [],
+  "targets": [],
   "workers": {
     "douyin": {
       "enabled": true,

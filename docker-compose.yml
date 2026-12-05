@@ -1,59 +1,44 @@
+# 火花管家（SparkKeeper）纯 Docker 部署
+# 飞牛 NAS 用户请优先使用应用中心插件包（fpk），无需本文件。
+#
+#   docker compose up -d          # 拉取公共镜像启动
+#   docker compose build          # 或本地构建（首次较慢，需拉 Chromium 基础层）
+#   docker compose logs -f        # 看日志
+#
+# 启动后浏览器打开 http://<主机IP>:8787 （默认无密码，仅监听本机时用 127.0.0.1）
+# 首次进入「账号管理」新建账号并扫码登录，之后在「续火花设置」里定时间与对象。
 services:
-  # Web 控制台：配置管理、手动触发、状态/历史查询
-  web:
+  sparkkeeper:
+    # 公共镜像（与飞牛插件包同源）；想自己构建就保留下面 build: 并 `docker compose build`
+    image: maglcal/sparkkeeper:v0.1.0
     build: .
-    image: sparkflow-nas:local
-    container_name: sparkflow-web
+    container_name: sparkkeeper
     restart: unless-stopped
+    # 浏览器渲染峰值约 1GB，给 1.5G 硬上限（超限只牺牲当轮任务，不拖死宿主机）
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    cpus: 2.0
+    pids_limit: 300
+    shm_size: 256mb
     environment:
       TZ: ${TZ:-Asia/Shanghai}
+      # 控制台访问令牌：留空 = 无密码（仅建议绑 127.0.0.1 时留空）
       SPARKFLOW_UI_TOKEN: ${SPARKFLOW_UI_TOKEN:-}
-      SPARKFLOW_CONFIG_FILE: /app/config.json
-      SPARKFLOW_STATE_FILE: /app/data/state.db
-      SPARKFLOW_STORAGE_KEY_FILE: ${SPARKFLOW_STORAGE_KEY_FILE:-}
+      SPARKFLOW_CONFIG_DIR: /app/etc
+      SPARKFLOW_STATE_FILE: /app/var/state.db
+      SPARKFLOW_LOG_DIR: /app/var/logs
+      # 登录态与浏览器 profile 必须落在持久卷上，否则容器重建要重新扫码
+      SPARKFLOW_PROFILE_ROOT: /app/var/douyin
+      SPARKFLOW_QR_DIR: /app/var/douyin-qr
+      # 同一时刻只允许一个浏览器实例（登录/抓取/发送共用闸门）
+      SPARKFLOW_BROWSER_CONCURRENCY: "1"
       SPARKFLOW_NOTIFY_WEBHOOK_URL: ${SPARKFLOW_NOTIFY_WEBHOOK_URL:-}
       SPARKFLOW_BARK_BASE_URL: ${SPARKFLOW_BARK_BASE_URL:-}
       SPARKFLOW_BARK_DEVICE_KEY: ${SPARKFLOW_BARK_DEVICE_KEY:-}
     ports:
-      - "${SPARKFLOW_BIND_ADDRESS:-127.0.0.1}:${SPARKFLOW_WEB_PORT:-8787}:8787"
+      # 对外暴露就把 127.0.0.1 改成 0.0.0.0，并强烈建议设置 SPARKFLOW_UI_TOKEN
+      - "${SPARKFLOW_BIND_ADDRESS:-127.0.0.1}:8787:8787"
     volumes:
-      - ./config.json:/app/config.json:ro
-      - ./data:/app/data
-      - ./logs:/app/logs
-    command: python main.py --web --host 0.0.0.0 --port 8787
-
-  # 调度器：在发送窗口内按配置分发任务，一次性退出由 restart 策略或外部 cron 控制
-  scheduler:
-    image: sparkflow-nas:local
-    container_name: sparkflow-scheduler
-    restart: unless-stopped
-    depends_on:
-      - web
-    environment:
-      TZ: ${TZ:-Asia/Shanghai}
-      SPARKFLOW_CONFIG_FILE: /app/config.json
-      SPARKFLOW_STATE_FILE: /app/data/state.db
-      SPARKFLOW_STORAGE_KEY_FILE: ${SPARKFLOW_STORAGE_KEY_FILE:-}
-      SPARKFLOW_WEBHOOK_URL: ${SPARKFLOW_WEBHOOK_URL:-}
-      SPARKFLOW_SCRIPT_CMD: ${SPARKFLOW_SCRIPT_CMD:-}
-      SPARKFLOW_NOTIFY_WEBHOOK_URL: ${SPARKFLOW_NOTIFY_WEBHOOK_URL:-}
-      SPARKFLOW_BARK_BASE_URL: ${SPARKFLOW_BARK_BASE_URL:-}
-      SPARKFLOW_BARK_DEVICE_KEY: ${SPARKFLOW_BARK_DEVICE_KEY:-}
-    volumes:
-      - ./config.json:/app/config.json:ro
-      - ./data:/app/data
-      - ./logs:/app/logs
-    command: python scripts/cron_runner.py --loop
-
-  # 手动/一次性任务：docker compose run --rm task python main.py --doTask
-  task:
-    image: sparkflow-nas:local
-    profiles: ["cli"]
-    environment:
-      TZ: ${TZ:-Asia/Shanghai}
-      SPARKFLOW_CONFIG_FILE: /app/config.json
-      SPARKFLOW_STATE_FILE: /app/data/state.db
-    volumes:
-      - ./config.json:/app/config.json:ro
-      - ./data:/app/data
-      - ./logs:/app/logs
+      - ./etc:/app/etc          # 配置
+      - ./var:/app/var          # 状态库 / 日志 / 登录态 / 二维码
+    command: sh /app/scripts/serve_all.sh

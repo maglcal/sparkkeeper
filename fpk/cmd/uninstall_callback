@@ -1,5 +1,81 @@
 #!/bin/bash
+# 卸载完成后兜底再清理一次（幂等）。
+# uninstall_init 已停容器并删过一轮，这里在容器销毁后再删一遍，
+# 防止卸载流程中容器被短暂拉起、或文件句柄未释放导致目录被重建。
+#
+# 路径说明与 uninstall_init 一致：TRIM_APPDEST 是程序文件目录
+# （/var/apps/<appname>/target），数据在 /var/apps/<appname>/shares/<appname>。
 
-### This script is called after the user uninstalls the application.
+APP_NAME="sparkkeeper"
+LOG="${TRIM_PKGTMP:-/tmp}/sparkkeeper-uninstall.log"
+# 平台临时目录不可写时退到 /tmp，保证排障日志一定落得下来
+touch "$LOG" 2>/dev/null || LOG="/tmp/sparkkeeper-uninstall.log"
+
+log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG" 2>/dev/null; }
+
+case "${wizard_delete_data:-}" in
+  delete|DELETE|Delete|true|TRUE|True|1|yes|YES|on|ON) ;;
+  *) log "callback skip: wizard_delete_data='${wizard_delete_data:-}'"; exit 0 ;;
+esac
+
+[ -n "${TRIM_APPDEST:-}" ] || { log "callback skip: TRIM_APPDEST empty"; exit 0; }
+
+app_root=""
+dest="${TRIM_APPDEST%/}"
+case "$dest" in
+  */target) app_root="${dest%/target}" ;;
+  *) app_root="$(dirname "$dest")" ;;
+esac
+case "$app_root" in
+  */apps/"$APP_NAME") ;;
+  *) app_root="" ;;
+esac
+
+handled=0
+
+clean_share() {
+  share="$1"
+  case "$share" in
+    */apps/"$APP_NAME"/shares/"$APP_NAME"|*/apps/"$APP_NAME"/share/"$APP_NAME") ;;
+    *) log "callback skip(unsafe): $share"; return 0 ;;
+  esac
+  [ -d "$share" ] || { log "callback absent: $share"; return 0; }
+
+  handled=$((handled + 1))
+  real="$(readlink -f "$share" 2>/dev/null || true)"
+  # 与 uninstall_init 同一条约束：软链只能指向本应用的共享目录。
+  if [ -n "$real" ] && [ "$real" != "$share" ]; then
+    case "$real" in
+      */"$APP_NAME") ;;
+      *) log "callback skip(unsafe symlink): $share -> $real"; handled=$((handled - 1)); return 0 ;;
+    esac
+  fi
+  log "callback delete: $share (real=${real:-n/a})"
+
+  rm -rf "$share/etc" "$share/data" >>"$LOG" 2>&1 || true
+  if [ -n "$real" ] && [ "$real" != "$share" ] && [ -d "$real" ]; then
+    rm -rf "$real/etc" "$real/data" >>"$LOG" 2>&1 || true
+  fi
+
+  rmdir "$share" >>"$LOG" 2>&1 || true
+  if [ -n "$real" ] && [ "$real" != "$share" ]; then
+    rmdir "$real" >>"$LOG" 2>&1 || true
+  fi
+
+  if [ -d "$share/etc" ] || [ -d "$share/data" ]; then
+    log "callback FAIL still present: $share"
+  else
+    log "callback ok removed: $share/etc $share/data"
+  fi
+}
+
+if [ -n "$app_root" ]; then
+  clean_share "$app_root/shares/$APP_NAME"
+  clean_share "$app_root/share/$APP_NAME"
+fi
+
+[ "$handled" -gt 0 ] || clean_share "/var/apps/$APP_NAME/shares/$APP_NAME"
+
+[ "$handled" -gt 0 ] || log "callback warn: no share directory found"
 
 exit 0

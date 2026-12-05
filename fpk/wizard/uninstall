@@ -1,0 +1,31 @@
+[
+  {
+    "stepTitle": "卸载选项",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "保留数据：抖音登录态、账号与好友配置、发送记录、运行日志都留在 NAS 的共享目录里，重新安装后可直接继续使用，不用重新扫码。"
+      },
+      {
+        "type": "tips",
+        "helpText": "删除数据：适合这台设备不再使用，或想把应用彻底恢复成全新状态。只清理本应用的配置与数据，删除后无法恢复。"
+      },
+      {
+        "type": "radio",
+        "field": "wizard_delete_data",
+        "label": "卸载后的数据处理",
+        "initValue": "keep",
+        "options": [
+          {
+            "label": "保留所有数据（推荐）",
+            "value": "keep"
+          },
+          {
+            "label": "删除所有数据，不可恢复",
+            "value": "delete"
+          }
+        ]
+      }
+    ]
+  }
+]

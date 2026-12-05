@@ -1,7 +1,7 @@
 services:
   sparkkeeper:
     # 飞牛不现场构建镜像，此处必须是已推送到公共仓库的真实引用
-    image: crpi-jrlxnpgdofwh5fht.cn-chengdu.personal.cr.aliyuncs.com/maglcal/sparkkeeper:v0.2.0-dev33
+    image: crpi-jrlxnpgdofwh5fht.cn-chengdu.personal.cr.aliyuncs.com/maglcal/sparkkeeper:v0.1.0
     container_name: sparkkeeper
     restart: unless-stopped
     # 4G 小主机保护：没有硬上限时浏览器峰值会拖死整个系统（现场已复现卡死）。
@@ -33,7 +33,9 @@ services:
       SPARKFLOW_BARK_BASE_URL: ${SPARKFLOW_BARK_BASE_URL:-}
       SPARKFLOW_BARK_DEVICE_KEY: ${SPARKFLOW_BARK_DEVICE_KEY:-}
     ports:
-      - "8787:8787"
+      # 宿主机端口由 manifest.service_port（= 安装向导里的 wizard_port）决定，
+      # 系统以 TRIM_SERVICE_PORT 注入；容器内固定监听 8787 不变。
+      - "${TRIM_SERVICE_PORT:-8787}:8787"
     volumes:
       # 飞牛 data-share 托管的持久化目录，升级不丢配置与状态
       - /var/apps/sparkkeeper/shares/sparkkeeper/etc:/app/etc

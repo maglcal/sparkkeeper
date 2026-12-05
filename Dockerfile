@@ -8,7 +8,10 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-COPY requirements.txt /app/requirements.txt
+# 生产镜像只用带 hash 的锁文件：直接依赖 + 全部传递依赖都精确到版本并校验
+# sha256，换台机器、隔一个月构建装的都是同一套（requirements.txt 仅作人读速查）。
+# 重新生成：在装有 Docker 的主机跑 sh scripts/lock-requirements.sh
+COPY requirements.lock /app/requirements.lock
 
 # 国内网络可覆盖：--build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
 ARG PIP_INDEX_URL=https://pypi.org/simple
@@ -26,16 +29,14 @@ RUN apt-get update \
         libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
-# ---- 层 2~5：Python 依赖分开装 ----
-# 拆层不是为了好看：单层过大会导致镜像推送失败（此前 44MB 的单层就推不上去）
-RUN grep -E '^pydantic' /app/requirements.txt > /tmp/req-a.txt \
-    && pip install --no-cache-dir -i "$PIP_INDEX_URL" -r /tmp/req-a.txt
-RUN grep -E '^fastapi' /app/requirements.txt > /tmp/req-b.txt \
-    && pip install --no-cache-dir -i "$PIP_INDEX_URL" -r /tmp/req-b.txt
-RUN grep -E '^(uvicorn|httpx)' /app/requirements.txt > /tmp/req-c.txt \
-    && pip install --no-cache-dir -i "$PIP_INDEX_URL" -r /tmp/req-c.txt
-RUN grep -E '^playwright' /app/requirements.txt > /tmp/req-d.txt \
-    && pip install --no-cache-dir -i "$PIP_INDEX_URL" -r /tmp/req-d.txt
+# ---- 层 2：Python 依赖（带 hash 校验，一次装完）----
+# --require-hashes 必须一次喂完整的 lock：拆层会丢掉多行 --hash= 行，
+# 且 pip 会把没出现在本次 -r 里的传递依赖当成「未固定版本」直接拒绝。
+# 早前拆成 4 层是因为 ACR 推送报 unknown manifest class——后来查明根因是
+# OCI provenance/sbom（构建侧已用 --provenance=false --sbom=false 关闭），
+# 不是层大小；现在单层 Python 依赖 + 单独的 Chromium 层即可稳定推送。
+RUN pip install --no-cache-dir --require-hashes -i "$PIP_INDEX_URL" \
+        -r /app/requirements.lock
 
 # ---- 层 6：Chromium 本体与系统运行库 ----
 # install-deps 会补齐 libnss3 / libatk / libgbm 等，漏装浏览器直接起不来

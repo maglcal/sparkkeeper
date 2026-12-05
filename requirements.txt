@@ -1,8 +1,14 @@
-fastapi>=0.110,<1.0
-uvicorn>=0.27,<1.0
-httpx>=0.26,<1.0
-pydantic>=2.6,<3.0
+# 人读速查表（0.2.0-36 起）：只列直接依赖与精确版本，**镜像构建不使用本文件**。
+# 生产构建用 requirements.lock（含全部传递依赖 + sha256，pip --require-hashes 校验）。
+# 升级流程：改 requirements.in -> 跑 sh scripts/lock-requirements.sh -> 提交 lock
+# -> 同步更新本文件，便于快速查看当前直接依赖版本。
+# 历史：0.2.0-34 把 >=x,<y 区间改成精确版本，解决「同一份源码不同时间构建装到不同版本」。
+#       0.2.0-36 补上传递依赖的 hash 锁，构建完全可复现。
+fastapi==0.165.1
+uvicorn==0.55.0
+httpx==0.29.0
+pydantic==2.14.4
 # zoneinfo 在无系统 tzdata 的环境（Windows / 精简容器）必须靠这个包，否则
 # ZoneInfo('Asia/Shanghai') 抛 ZoneInfoNotFoundError，定时器每轮异常
-tzdata>=2024.1
-playwright>=1.65,<2.0
+tzdata==2026.6
+playwright==1.65.3

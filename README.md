@@ -2,9 +2,9 @@
 
 面向飞牛（fnOS） NAS 的**抖音火花托管服务**。参考 `halfwaystudent/douyin-sparkflow` 的分层与代码组织方式独立重写：调度骨架与发送通道分离，`douyin` worker 用浏览器完成「每天给指定好友发一条消息」，另外保留 webhook / 脚本 / 空操作三种通用 worker。
 
-> 应用名：火花管家，安装标识 `sparkkeeper`（安装路径 `/var/apps/sparkkeeper`）。仓库目录沿用 `sparkflow-nas`，与安装标识不一致，仅影响开发路径，不影响运行。
-> 版本：0.2.0。发布标签规范：`main-v0.2.0`。
-> 交付形态：飞牛 **Docker 类型 fpk**（`fpk/` 目录）+ 可直接运行的 Docker compose。打包步骤见 `docs/fpk-build.md`。
+> 应用名：火花管家，安装标识 `sparkkeeper`。仓库目录沿用历史名 `sparkflow-nas`，仅影响开发路径，不影响运行。
+> 版本：**0.1.0（首个正式版）**。发布标签规范：`main-v0.1.0`。
+> 两种交付形态：① 飞牛（fnOS）**插件包 fpk**（`fpk/` 目录，适合应用中心一键安装）；② **纯 Docker compose**（任意有 Docker 的 NAS / 主机）。
 
 ## 先说清楚边界
 
@@ -33,9 +33,11 @@ sparkflow-nas/
 ├── README.md
 ├── CHANGELOG.md
 ├── .env.example              # 环境变量模板（密钥只走这里）
-├── requirements.txt
+├── requirements.in           # 直接依赖（人读，改这里升级）
+├── requirements.txt          # 直接依赖速查表（镜像构建不使用）
+├── requirements.lock         # 全量传递依赖 + sha256（镜像构建用，pip --require-hashes）
 ├── Dockerfile
-├── docker-compose.yml        # web / scheduler / task 三个 service
+├── docker-compose.yml        # 纯 Docker 单容器部署（web + 调度器一体）
 ├── config.json               # 运行时配置（由 config.example.json 复制）
 ├── app/
 │   ├── main.py               # CLI：--doTask / --patrol / --web
@@ -65,8 +67,14 @@ sparkflow-nas/
 │       └── run_task.sh       # 一次性任务入口
 ├── fpk/                      # 飞牛 Docker 类型 fpk 工程
 │   ├── manifest / config/ / cmd/ / wizard/
-│   └── app/docker/docker-compose.yaml
-├── scripts/build-fpk.sh      # 注入镜像 + 版本并打包
+│   ├── ICON.PNG / ICON_256.PNG                # 应用中心图标
+│   ├── app/docker/docker-compose.yaml
+│   └── app/ui/images/icon_64.png / icon_256.png # 桌面格子图标（缺了桌面就空白）
+├── scripts/
+│   ├── release.sh            # 一键出包：同步 CT108 → 构建 → 推送 → 签名打包 → 取回核对
+│   ├── build-fpk.sh          # 打包（含桌面图标校验 + 产物复查）
+│   ├── lock-requirements.sh  # 在 python:3.11-slim 里重新生成带 hash 的锁
+│   └── cleanup.sh            # 清理旧 dist 包 / 历史镜像 / 构建缓存（默认只列清单）
 └── tests/
 ```
 
@@ -74,24 +82,51 @@ sparkflow-nas/
 
 ## 快速开始
 
-已发布镜像（公开，可直接拉）：
+### 方式一：飞牛 NAS 插件包（推荐）
 
-- `maglcal/sparkkeeper:v0.1.0`
-- `maglcal/sparkkeeper:latest`
-- digest `sha256:060f9e27…f8d3a`（两者同一镜像）
+在飞牛应用中心安装「火花管家」，或手动安装 `sparkkeeper-v0.1.0.fpk`。安装向导会问一个控制台端口，装完桌面出现入口，无需碰命令行。升级配置、登录态都在插件数据目录里，升级不丢。
 
-本机构建：
+### 方式二：纯 Docker（任意 NAS / 服务器）
+
+公共镜像（与飞牛插件同源，直接拉）：
 
 ```bash
-cp app/config.example.json config.json
-cp .env.example .env          # 按需填写；密钥只放这里
-docker compose up -d --build
-docker compose logs -f web
+mkdir sparkkeeper && cd sparkkeeper
+curl -O https://raw.githubusercontent.com/maglcal/sparkkeeper/main/docker-compose.yml
+docker compose up -d
+docker compose logs -f
 ```
 
-直接用已发布镜像（不本地构建）：把 compose 里各 service 的 `build:` 换成 `image: maglcal/sparkkeeper:v0.1.0`。
+- 镜像：`maglcal/sparkkeeper:v0.1.0`（`latest` 跟随最新正式版）
+- 首次启动后浏览器打开 `http://<主机IP>:8787`，进「账号管理」新建账号并扫码登录，再到「续火花设置」定时间与对象
+- 想自己构建：仓库自带 `Dockerfile`，`docker compose build` 即可（依赖已用带 sha256 的 `requirements.lock` 锁定）
+- 默认只监听 `127.0.0.1:8787`；要远程访问，设 `SPARKFLOW_UI_TOKEN` 并把 compose 里的 `SPARKFLOW_BIND_ADDRESS` 改为 `0.0.0.0`（或挂反向代理）。设了令牌后首次用 `http://<地址>:8787/?token=你的令牌` 进入
 
-Web 控制台默认只在 `127.0.0.1:8787` 监听。要远程访问，设置 `SPARKFLOW_UI_TOKEN` 并把 `SPARKFLOW_BIND_ADDRESS` 改为 `0.0.0.0`，或挂到飞牛反向代理后。
+### 出包与维护
+
+```bash
+# 一键出包（本机跑，构建/签名在配置了 ssh 别名 docker-server 的构建机上完成）
+VERSION=0.2.0-36 DEV=54 ./scripts/release.sh
+
+# 升级依赖：改 requirements.in → 重新生成锁 → 同步改 requirements.txt 速查表
+sh scripts/lock-requirements.sh
+
+# 清理：默认只列清单，确认后加 --apply 才动手
+./scripts/cleanup.sh
+./scripts/cleanup.sh --apply
+```
+
+`release.sh` 每个耗时步骤都在 CT108 后台起、写 `*.done` 记录退出码，本机用短连接轮询——避免构建期 ssh 长连接被重置导致任务中断。打包脚本会校验 `fpk/app/ui/images/` 的两个桌面图标存在且与根图标一致，并在产物 `app.tgz` 里复查一遍，缺一个就直接失败（0.2.0-35 曾因同步时排除 `*.png` 导致桌面图标空白）。
+
+**手动执行一轮**：页面点「立即执行一轮」后进入后台任务，可随时点「放弃本轮」停止后续目标（已发送的不回滚）。服务端默认 15 分钟超时（`SPARKFLOW_RUN_TIMEOUT_SECONDS`），即使浏览器动作卡死，轮询也会返回终态让界面脱离「执行中…」。
+
+设了令牌后，浏览器打开 `http://<地址>:8787/?token=你的令牌` 一次即可（会换成一个
+HttpOnly cookie，之后正常访问，二维码图片也能显示）；脚本用
+`Authorization: Bearer <令牌>`。所有写接口都要求同源，跨站页面发起的请求一律拒绝。
+
+通知凭据（Bark deviceKey、Webhook 地址）不进 `config.json`，统一存在运行目录的
+`secrets.json`（0600）；也可以改用环境变量 `SPARKFLOW_BARK_DEVICE_KEY` /
+`SPARKFLOW_NOTIFY_WEBHOOK_URL`，环境变量优先级更高。
 
 ## 抖音通道（续火花）
 
@@ -188,6 +223,7 @@ docker compose run --rm task python main.py --patrol
 - `dispatch.window`：`startHour`/`endHour` 支持跨零点（如 22→6）；`intervalMinutes` 是轮询频率。
 - `dispatch.jitter`：账号启动延迟、目标间隔的随机区间，避免固定节奏。
 - `dispatch.maxAttemptsPerDay`：单个目标每天最大尝试次数。
+- `dispatch.retryGapMinutes`：失败后隔多久才允许再试（默认 20 分钟）。定时器一分钟一轮，设 0 会让重试挤在几分钟内烧完。
 - `patrol.offsetMinutesBeforeWindow`：预留字段，巡查目前每轮都跑。
 - `storage`：只写环境变量名，不写实际密钥。
 
@@ -199,4 +235,5 @@ docker compose run --rm task python main.py --patrol
 
 ## 最近更新
 
-- 0.1.0 首个可交付版：调度骨架、可插拔 worker、状态机/CAS、只读巡查、通知、Web 控制台与容器化部署到位；新增飞牛 Docker 类型 fpk 打包工程（`fpk/` + 构建脚本）；通知新增 Bark 通道（公共服务/自建服务端，V2 /push），多通道并行送达。
+- **0.1.0 首个正式版**：抖音火花托管全链路落地（扫码登录含二次验证、定时发送、回读火花天数、防重复），执行后台化 + 可随时「放弃本轮」+ 超时收尾，跨站防护/账号名清理/密钥文件收紧，依赖 hash 锁定，桌面图标打包校验，关于页署名与赞赏合并一排。发布形态拆分为飞牛插件包 fpk 与纯 Docker compose 两条线。
+- 0.1.0 骨架期：调度骨架、可插拔 worker、状态机/CAS、只读巡查、通知、Web 控制台与容器化部署；飞牛 fpk 打包工程；Bark 通道多通道并行送达。

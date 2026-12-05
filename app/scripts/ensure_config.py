@@ -5,11 +5,15 @@
 （demo-account / worker=noop / dispatch.window），页面表现为「配置里没有
 抖音账号」，扫码登录与刷新火花状态两个按钮全灰（2026-12-04 现场）。
 
-这里做四件保守的事，全部先改内存、校验通过后才备份并落盘：
+这里做五件保守的事，全部先改内存、校验通过后才备份并落盘：
 1. 补齐被账号引用的 worker 定义（缺定义会被 _validate 拒绝启动）；
-2. 清理账号里指向已不存在 target 的引用；
-3. 没有任何 worker=douyin 的账号时，追加一个 douyin-main；
-4. dispatch 的旧 window 归一为 dailyTime + maxAttemptsPerDay=1。
+2. 清理账号里指向已不存在 target 的引用，并合并重复的 target（旧版保存接口
+   每次保存都追加一份同名好友）；
+3. 老配置里已有账号但全是非抖音账号时，追加一个 douyin-main（空数组不动，
+   新装与用户主动清空都保持零账号，由用户在页面上自己新建）；
+4. dispatch 的旧 window 归一为 dailyTime + maxAttemptsPerDay=3；
+5. 通知凭据（Bark deviceKey / Webhook URL）搬到 var/secrets.json（0600）并从
+   config.json 里删掉。
 
 只在真的需要改时才写盘，避免每次启动都把文件改脏。
 """
@@ -88,6 +92,21 @@ def main() -> int:
     if not isinstance(targets, list):
         targets = data["targets"] = []
         changed = True
+    # 2.1) target 去重：旧版保存接口每次保存都追加一份同名好友（id 是好友名哈希），
+    #      配置会无限膨胀，调度时同一好友还会被当成两个目标各发一次。
+    seen_t: set[str] = set()
+    deduped: list = []
+    for t in targets:
+        tid = t.get("id") if isinstance(t, dict) else None
+        if not tid or tid in seen_t:
+            continue
+        seen_t.add(tid)
+        deduped.append(t)
+    if len(deduped) != len(targets):
+        data["targets"] = targets = deduped
+        changed = True
+        notes.append("合并重复的好友目标")
+
     known = {t.get("id") for t in targets if isinstance(t, dict)}
     for acc in data.get("accounts") or []:
         if not isinstance(acc, dict):
@@ -98,12 +117,17 @@ def main() -> int:
             acc["targets"] = kept
             changed = True
 
-    # 3) 没有抖音账号就补一个（旧配置只有 demo-account 正是这种情况）
+    # 3) 只有「老配置里已经有账号、但没有抖音账号」才补一个（旧版示例配置
+    #    demo-account / worker=noop 正是这种情况）。
+    #    空数组是用户主动清空或新装默认值，必须尊重：既不造账号，也不让删掉的账号
+    #    在重启后复活（0.2.0-30 起新装不内置账号）。
     accs = data.get("accounts")
     if not isinstance(accs, list):
         accs = data["accounts"] = []
         changed = True
-    if not any(isinstance(a, dict) and a.get("worker") == "douyin" for a in accs):
+    has_any = any(isinstance(a, dict) for a in accs)
+    has_douyin = any(isinstance(a, dict) and a.get("worker") == "douyin" for a in accs)
+    if has_any and not has_douyin:
         used = {a.get("id") for a in accs if isinstance(a, dict)}
         aid, n = "douyin-main", 2
         while aid in used:
@@ -145,6 +169,17 @@ def main() -> int:
     if isinstance(patrol, dict) and "offsetMinutesBeforeWindow" in patrol:
         patrol.pop("offsetMinutesBeforeWindow", None)
         changed = True
+
+    # 5) 通知凭据搬出 config.json：etc 是用户会打开、备份、发给人看的目录，
+    #    密钥混在里面等于明文扩散。搬到 var/secrets.json（0600）后再从配置里删掉。
+    try:
+        from core import secrets
+
+        if secrets.migrate_from_config(data):
+            changed = True
+            notes.append("通知密钥移到 secrets.json")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[ensure_config] 密钥迁移跳过：{type(exc).__name__}: {exc}", flush=True)
 
     if not changed:
         print("[ensure_config] 配置结构正常，无需迁移", flush=True)

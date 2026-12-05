@@ -14,7 +14,7 @@ fpk/
 ├── wizard/                  # 安装向导
 ├── app/
 │   ├── docker/docker-compose.yaml   # image: maglcal/sparkkeeper:v0.1.0（真实引用）
-│   ├── ui/config                     # 桌面入口，端口 8787
+│   ├── ui/config                     # 桌面入口，port 取 ${wizard_port}
 │   └── ui/images/                    # 图标（scripts/make_icons.py 生成）
 ├── ICON.PNG / ICON_256.PNG
 ```
@@ -178,7 +178,7 @@ SIGN=0 ./scripts/build-fpk.sh
 - **ARM 不支持**：`platform=x86`，飞牛 ARM 机型当前无法安装第三方应用。
 - **镜像 tag 一致性**：compose 里的 tag 必须与已推送的 tag 完全一致（当前 `maglcal/sparkkeeper:v0.1.0`），否则安装报 `manifest unknown`。换版本要同时改 compose 与 manifest，并重推镜像。
 - **无签名包不可上架**：`SIGN=0` 只用于本地验证；`SIGN=1` 需要 fnpack 证书库里有有效证书（当前 2026-12-03 → 2027-12-03）。
-- **端口占用**：manifest 声明 `service_port=8787`，启动前飞牛会检查端口；被占用则改 compose 与 UI config 里的端口。
+- **端口可配**：manifest 写 `service_port=${wizard_port}`（需 fnOS 1.2.1200+，故 `os_min_version=1.2.1200`），安装向导的 `wizard_port` 决定端口；compose 用 `${TRIM_SERVICE_PORT:-8787}:8787` 映射，UI config 的 port 也用 `${wizard_port}`。三处必须指向同一个变量，只改一处会导致装不上、容器起来但打不开、或桌面图标跳错端口。容器内部始终监听 8787，不受用户选择影响。
 - **Bark 服务端**：只支持 V2 `/push` 接口；老版本服务端需升级。
 - **验签只能由飞牛判定**：签名载荷格式未公开，本地无法独立复现验签。
 

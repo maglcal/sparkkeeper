@@ -44,10 +44,16 @@ class Scheduler:
     def in_dispatch_window(self) -> bool:
         return self.daily_time_reached()
 
-    def run(self, *, force: bool = False) -> list[DispatchOutcome]:
+    def run(self, *, force: bool = False, should_cancel=None) -> list[DispatchOutcome]:
         """force=True 用于手动"立即执行一轮"：忽略当天时间点、dispatch 总闸与账号开关，
         即使自动续火花关闭也照发一轮（用户明确点了就是想发）。定时调度 force=False，
-        严格遵守所有开关。"""
+        严格遵守所有开关。
+
+        should_cancel：可选回调，返回 True 时在账号/目标间隙提前收工（协作式取消）。
+        """
+        def cancelled() -> bool:
+            return bool(should_cancel and should_cancel())
+
         if not force and not self.daily_time_reached():
             log.info("尚未到当天发送时间，跳过本轮调度")
             return []
@@ -71,6 +77,9 @@ class Scheduler:
         outcomes: list[DispatchOutcome] = []
 
         for acc in accs:
+            if cancelled():
+                log.warning("本轮收到取消信号，停止后续账号（已完成的目标不回滚）")
+                break
             with self.locks.acquire(acc.id, timeout=30) as got:
                 if not got:
                     log.warning("账号 %s 正被其他任务占用，跳过", acc.id)
@@ -88,6 +97,9 @@ class Scheduler:
                     random.shuffle(target_ids)
 
                 for tid in target_ids:
+                    if cancelled():
+                        log.warning("本轮收到取消信号，停止账号 %s 的后续目标", acc.id)
+                        break
                     target = tgts.get(tid)
                     if target is None or not target.enabled:
                         outcome.skipped += 1
@@ -96,11 +108,32 @@ class Scheduler:
                     # failed 占用一次尝试但允许再试（maxAttemptsPerDay 是失败重试上限），
                     # 否则一次偶发失败就把当天锁死，用户看到的就是"重跑全是跳过"。
                     max_attempts = int(self.config["dispatch"].get("maxAttemptsPerDay", 3))
-                    if not self.store.claim(acc.id, tid, day, max_attempts):
+                    # 失败重试要摊开：定时器一分钟一轮，若不限间隔，三次机会会在三分钟
+                    # 内全部烧完，之后一整天不再尝试。默认失败后隔 20 分钟才允许再试。
+                    # 手动「立即执行」是用户明确要现在发，不受这个间隔限制。
+                    retry_gap = 0 if force else int(
+                        self.config["dispatch"].get("retryGapMinutes", 20)
+                    ) * 60
+                    # 状态库异常（锁冲突/磁盘满）只该跳过这一个目标，不该整轮中断；
+                    # 旧实现让 IntegrityError 冒到 run_tasks 外层，当天所有目标全废。
+                    try:
+                        claimed = self.store.claim(
+                            acc.id, tid, day, max_attempts, min_retry_seconds=retry_gap
+                        )
+                    except Exception:  # noqa: BLE001
+                        log.exception("状态占位失败，跳过目标 %s/%s", acc.id, tid)
+                        outcome.skipped += 1
+                        continue
+                    if not claimed:
                         outcome.skipped += 1
                         continue
 
-                    current = self.store.get(acc.id, tid, day)
+                    try:
+                        current = self.store.get(acc.id, tid, day)
+                    except Exception:  # noqa: BLE001
+                        log.exception("读取占位记录失败，跳过目标 %s/%s", acc.id, tid)
+                        outcome.skipped += 1
+                        continue
                     generation = int(current["generation"]) if current else 0
                     try:
                         worker = self.registry.get(acc.worker)
@@ -112,9 +145,14 @@ class Scheduler:
                         result = self.registry.failure(type(exc).__name__)
 
                     status = ev.decide_status(result.ok, result.evidence)
-                    committed = self.store.finish(
-                        acc.id, tid, day, generation, status, result.evidence, result.detail
-                    )
+                    try:
+                        committed = self.store.finish(
+                            acc.id, tid, day, generation, status, result.evidence, result.detail
+                        )
+                    except Exception:  # noqa: BLE001
+                        log.exception("状态提交失败，目标 %s 记为待核验", tid)
+                        outcome.uncertain += 1
+                        continue
                     if not committed:
                         log.warning("状态提交被拒绝（generation 变化），目标 %s 记为跳过", tid)
                         outcome.skipped += 1

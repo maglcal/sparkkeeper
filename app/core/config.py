@@ -1,4 +1,4 @@
-"""配置加载与校验：文件为主，密钥类字段只从环境变量读取。"""
+"""配置加载与校验：文件为主；密钥类字段只从环境变量或 secrets.json 读取。"""
 from __future__ import annotations
 
 import json
@@ -52,9 +52,31 @@ def _migrate(data: dict[str, Any]) -> None:
         attempts = 0
     if attempts < 3:
         dispatch["maxAttemptsPerDay"] = 3
+    # 失败重试间隔：定时器一分钟一轮，没有间隔就会把 3 次机会在三分钟内烧完。
+    try:
+        gap = int(dispatch.get("retryGapMinutes", 0))
+    except (TypeError, ValueError):
+        gap = 0
+    if gap <= 0:
+        dispatch["retryGapMinutes"] = 20
     patrol = data.get("patrol")
     if isinstance(patrol, dict):
         patrol.pop("offsetMinutesBeforeWindow", None)
+
+    # 旧版保存逻辑会重复追加同名好友的 target（每次保存多一条），
+    # 这里按 id 去重保序，避免 _validate 在用户已有坏配置时直接拒绝启动。
+    tgts = data.get("targets")
+    if isinstance(tgts, list):
+        seen: set[str] = set()
+        deduped: list[Any] = []
+        for t in tgts:
+            tid = t.get("id") if isinstance(t, dict) else None
+            if not tid or tid in seen:
+                continue
+            seen.add(tid)
+            deduped.append(t)
+        if len(deduped) != len(tgts):
+            data["targets"] = deduped
 
 
 def _validate(data: dict[str, Any]) -> None:
@@ -64,7 +86,16 @@ def _validate(data: dict[str, Any]) -> None:
     if not isinstance(data["accounts"], list) or not isinstance(data["targets"], list):
         raise ConfigError("accounts / targets 必须是数组")
 
-    target_ids = {t.get("id") for t in data["targets"] if isinstance(t, dict)}
+    target_ids: set[str] = set()
+    for t in data["targets"]:
+        if not isinstance(t, dict) or not t.get("id"):
+            raise ConfigError("每个 target 必须有 id")
+        # 同名好友的 id 是名字哈希，两个账号共用同一好友时 id 相同。
+        # 旧实现允许同一 id 出现多条（每次保存都追加一份），列表无限膨胀，
+        # 调度时同一好友也被当成两个目标各发一次。
+        if t["id"] in target_ids:
+            raise ConfigError(f"target id 重复：{t['id']}")
+        target_ids.add(t["id"])
     account_ids: set[str] = set()
     for a in data["accounts"]:
         if not isinstance(a, dict) or not a.get("id"):

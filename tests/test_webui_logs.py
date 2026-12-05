@@ -23,7 +23,7 @@ class TestHumanizeLog(unittest.TestCase):
             ("cron", "已到每天发送时间，开始一轮调度", "到点"),
             ("scheduler", "调度完成：[{'account_id': 'douyin-main', 'skipped': 1, 'sent': 0, 'failed': 0, 'uncertain': 0, 'errors': []}]", "跳过"),
             ("douyin.client", "私信浮层状态：logged_in 会话列表可见（18 项）", "18"),
-            ("douyin.client", "已发送给 丶许诺，页面已回显", "丶许诺"),
+            ("douyin.client", "已发送给 丶示例，页面已回显", "丶示例"),
             ("webui", "火花抓取完成 job=451bada93192 会话数=18", "共 18 个会话"),
         ]
         for name, raw, expect in cases:
@@ -49,7 +49,7 @@ class TestLogsEndpoint(unittest.TestCase):
             p = Path(d) / "sparkflow.log"
             p.write_text(
                 "\n".join([
-                    "2026-12-05 00:12:29,001 INFO [douyin.client] 已发送给 丶许诺，页面已回显",
+                    "2026-12-05 00:12:29,001 INFO [douyin.client] 已发送给 丶示例，页面已回显",
                     "2026-12-05 00:12:30,002 INFO [douyin.login] 某条噪音",
                     "2026-12-05 00:13:56,003 INFO [cron] 已到每天发送时间，开始一轮调度",
                     "2026-12-05 00:14:26,004 INFO [scheduler] 调度完成：[{'account_id': 'douyin-main', 'skipped': 1, 'sent': 0, 'failed': 0, 'uncertain': 0, 'errors': []}]",
@@ -60,7 +60,7 @@ class TestLogsEndpoint(unittest.TestCase):
                 rows = logs(_FakeRequest(), limit=20)
             self.assertEqual(len(rows), 3)
             self.assertTrue(all("time" in r and "text" in r for r in rows))
-            self.assertTrue(any("丶许诺" in r["text"] for r in rows))
+            self.assertTrue(any("丶示例" in r["text"] for r in rows))
             self.assertTrue(any("到点" in r["text"] for r in rows))
 
     def test_repeated_polls_are_collapsed(self):

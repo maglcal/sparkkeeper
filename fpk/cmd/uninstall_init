@@ -1,5 +1,116 @@
 #!/bin/bash
+# 卸载前执行：用户在卸载向导里选择「删除所有数据」时清理持久化数据。
+# 默认（选择保留、变量缺失或取值不认识）完整保留，重装后可直接沿用原配置与抖音登录态。
+#
+# 路径要点（0.2.0-28 修正，此前一直是错的）：
+#   TRIM_APPDEST 指向程序文件目录 /var/apps/<appname>/target，不是应用根目录。
+#   真实数据在 /var/apps/<appname>/shares/<appname>/{etc,data}
+#   —— 由 config/resource 的 data-share 声明，也是 compose 里 bind mount 的路径。
+#   旧写法 ${TRIM_APPDEST}/shares/sparkkeeper 拼出 .../target/shares/... 并不存在，
+#   导致「删除所有数据」静默失效，选了也等于没选（0.2.0-27 及以前）。
 
-### This script is called after the user uninstalls the application.
+APP_NAME="sparkkeeper"
+CONTAINER_NAME="sparkkeeper"
+LOG="${TRIM_PKGTMP:-/tmp}/sparkkeeper-uninstall.log"
+# 平台临时目录不可写时退到 /tmp，保证排障日志一定落得下来
+touch "$LOG" 2>/dev/null || LOG="/tmp/sparkkeeper-uninstall.log"
+
+log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG" 2>/dev/null; }
+
+# 只有明确选择「删除」才继续；其余一切情况（保留、空值、乱值）直接退出。
+case "${wizard_delete_data:-}" in
+  delete|DELETE|Delete|true|TRUE|True|1|yes|YES|on|ON) ;;
+  *) log "skip: wizard_delete_data='${wizard_delete_data:-}'"; exit 0 ;;
+esac
+
+# 平台未给安装目录时不动手，避免在异常环境里误删。
+[ -n "${TRIM_APPDEST:-}" ] || { log "skip: TRIM_APPDEST empty"; exit 0; }
+
+log "trigger: TRIM_APPDEST=${TRIM_APPDEST} TRIM_PKGETC=${TRIM_PKGETC:-} TRIM_PKGVAR=${TRIM_PKGVAR:-}"
+
+# 先停容器：容器可能还在写数据库或日志，边写边删会被立刻重新创建。
+if command -v docker >/dev/null 2>&1; then
+  docker stop "$CONTAINER_NAME" >>"$LOG" 2>&1 || true
+  log "docker stop $CONTAINER_NAME done"
+fi
+
+# 由 TRIM_APPDEST 推出应用根（/var/apps/<appname>），再列出候选共享目录。
+app_root=""
+dest="${TRIM_APPDEST%/}"
+case "$dest" in
+  */target) app_root="${dest%/target}" ;;
+  *) app_root="$(dirname "$dest")" ;;
+esac
+case "$app_root" in
+  */apps/"$APP_NAME") ;;
+  *) app_root="" ;;
+esac
+
+fail=0
+handled=0
+
+clean_share() {
+  # $1 = 共享目录；只允许落在 /apps/sparkkeeper/shares/sparkkeeper（或 share 变体）
+  share="$1"
+  case "$share" in
+    */apps/"$APP_NAME"/shares/"$APP_NAME"|*/apps/"$APP_NAME"/share/"$APP_NAME") ;;
+    *) log "skip(unsafe): $share"; return 0 ;;
+  esac
+  [ -d "$share" ] || { log "skip(absent): $share"; return 0; }
+
+  handled=$((handled + 1))
+  real="$(readlink -f "$share" 2>/dev/null || true)"
+  # 软链只认指向本应用自己的共享目录。曾经的写法只要 "$share" 像样就按 real 删，
+  # 一旦 shares 被指到别的应用/系统目录，就会删掉别人家的 etc、data。
+  if [ -n "$real" ] && [ "$real" != "$share" ]; then
+    case "$real" in
+      */"$APP_NAME") ;;
+      *) log "skip(unsafe symlink): $share -> $real"; handled=$((handled - 1)); return 0 ;;
+    esac
+  fi
+  log "delete: $share (real=${real:-n/a})"
+
+  rm -rf "$share/etc" "$share/data" >>"$LOG" 2>&1 || true
+
+  # 共享目录若是软链接（常见：shares -> /vol?/@appshare），按真实路径再删一次，
+  # 防止某些版本下 rm 只处理了链接层。
+  if [ -n "$real" ] && [ "$real" != "$share" ] && [ -d "$real" ]; then
+    rm -rf "$real/etc" "$real/data" >>"$LOG" 2>&1 || true
+  fi
+
+  # 共享根目录若已清空则一并移除；rmdir 只在空时成功，非空会保留其他文件。
+  rmdir "$share" >>"$LOG" 2>&1 || true
+  if [ -n "$real" ] && [ "$real" != "$share" ]; then
+    rmdir "$real" >>"$LOG" 2>&1 || true
+  fi
+
+  if [ -d "$share/etc" ] || [ -d "$share/data" ]; then
+    log "FAIL still present: $share"
+    fail=1
+  else
+    log "ok removed: $share/etc $share/data"
+  fi
+}
+
+if [ -n "$app_root" ]; then
+  clean_share "$app_root/shares/$APP_NAME"
+  clean_share "$app_root/share/$APP_NAME"
+else
+  log "warn: cannot derive app root from TRIM_APPDEST"
+fi
+
+# 兜底：标准安装位置。只有前面一个都没命中时才尝试，避免与推导路径重复。
+[ "$handled" -gt 0 ] || clean_share "/var/apps/$APP_NAME/shares/$APP_NAME"
+
+if [ "$handled" -eq 0 ]; then
+  log "warn: no share directory found; nothing removed"
+  if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+    echo "未找到应用数据目录，未删除任何数据。请在文件管理器中手动清理 sparkkeeper 共享目录。" > "$TRIM_TEMP_LOGFILE"
+  fi
+elif [ "$fail" -ne 0 ]; then
+  if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+    echo "部分应用数据未能删除（可能仍被占用）。请停止应用后重试，或在文件管理器中手动删除 sparkkeeper 共享目录。" > "$TRIM_TEMP_LOGFILE"
+  fi
+fi
 
 exit 0

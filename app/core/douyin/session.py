@@ -12,6 +12,7 @@ cron 每次起进程都能直接复用，不需要重复登录。
 from __future__ import annotations
 
 import os
+import shutil
 import socket
 import subprocess
 import threading
@@ -32,6 +33,18 @@ log = get_logger("douyin.session")
 # 默认落在 /app/var 下：compose 只把 /app/var 挂成持久卷，
 # 放 /app/data 的话容器一重建登录态就没了。
 DEFAULT_PROFILE_ROOT = os.getenv("SPARKFLOW_PROFILE_ROOT", "/app/var/douyin")
+
+
+def _harden_dir(path: Path) -> None:
+    """登录态目录收紧到 0700：里面是 Cookie/存储凭据，同机其他账号不该能读。
+
+    容器里虽然有独立用户，但用户可能把 var 目录映射到共享卷；Windows 上 chmod
+    基本是空操作，失败也不该影响主流程，所以只做尽力而为。
+    """
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
 # 私信浮层是固定宽度布局（会话列表 + 对话区，合计约 760px），
 # 1440x900 纯属浪费：视口越大，Chromium 合成的图层位图越大。
 # 实测再降到 1152x720 只省约 13MB，却可能让验证弹窗需要滚动，
@@ -183,6 +196,7 @@ def _profile_lock_path(account_id: str) -> Path:
     safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in account_id)
     p = Path(DEFAULT_PROFILE_ROOT) / safe
     p.mkdir(parents=True, exist_ok=True)
+    _harden_dir(p)
     return p / ".browser.lock"
 
 
@@ -242,19 +256,47 @@ def account_lock(account_id: str, *, wait: float | None = None):
         local_lock.release()
 
 
+def _profile_name(account_id: str) -> str:
+    """账号 id → profile 目录名。所有入口必须共用这一处净化规则。"""
+    return "".join(c if c.isalnum() or c in "-_" else "_" for c in account_id)
+
+
+def profile_path(account_id: str) -> Path:
+    """profile 目录路径（不创建）。用于读取/删除，避免仅查询就建出空目录。"""
+    return Path(DEFAULT_PROFILE_ROOT) / _profile_name(account_id)
+
+
 def profile_dir(account_id: str) -> Path:
-    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in account_id)
-    p = Path(DEFAULT_PROFILE_ROOT) / safe
+    p = profile_path(account_id)
     p.mkdir(parents=True, exist_ok=True)
+    _harden_dir(p)
     return p
 
 
 def profile_ready(account_id: str) -> bool:
     """profile 里是否已经有内容（大致等价于"扫过码"）。"""
-    p = Path(DEFAULT_PROFILE_ROOT) / account_id
+    p = profile_path(account_id)
     if not p.exists():
         return False
     return any(p.iterdir())
+
+
+def remove_profile(account_id: str) -> bool:
+    """删除账号时连带清掉它的浏览器 profile（登录态）。
+
+    参数化路径必须是净化后的目录，且解析后仍在 PROFILE_ROOT 之内才动手：
+    account_id 来自配置文件（用户可编辑），不能拿它直接拼路径去 rmtree。
+    返回是否真的删掉了目录。
+    """
+    root = Path(DEFAULT_PROFILE_ROOT).resolve()
+    target = profile_path(account_id)
+    if not target.exists():
+        return False
+    real = target.resolve()
+    if real == root or root not in real.parents:
+        raise ValueError(f"拒绝对 profile 根目录之外动手：{real}")
+    shutil.rmtree(real, ignore_errors=False)
+    return True
 
 
 # Chromium 上次非正常退出（容器重启 / 被 kill）会在 profile 里留下 Singleton 锁，

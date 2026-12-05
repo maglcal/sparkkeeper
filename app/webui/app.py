@@ -1,23 +1,36 @@
 """FastAPI 控制台：状态、配置只读视图、历史、手动触发。
 
-鉴权：设置 SPARKFLOW_UI_TOKEN 后所有 API 需 Bearer；未设置时只信任内网来源。
-为什么不是只信任回环：容器发布端口后，请求经过 docker 网关进来，来源是
-172.17.0.1 这类内网地址而不是 127.0.0.1，只放行回环会让控制台整站 401
-（飞牛上装包后就是这个表现）。
+鉴权分两种模式：
+1. 默认（未设 SPARKFLOW_UI_TOKEN）：只信任内网来源。容器发布端口后请求经
+   docker 网关进来，来源是 172.17.0.1 这类内网地址而不是 127.0.0.1，只放行
+   回环会让控制台整站 401（飞牛上装包后就是这个表现）。
+2. 安全模式（设了 SPARKFLOW_UI_TOKEN）：Bearer 头或登录 cookie 二选一。
+   浏览器首次带 ?token=xxx 打开首页会换到一个 HttpOnly cookie（SameSite=Lax），
+   之后页面里的接口与二维码图片都靠 cookie 自动带上；脚本/curl 用 Authorization。
+   旧版只认 Bearer，而前端从不发这个头 —— 一开安全模式全站 401，等于开关一开就废。
+
+另外，所有写操作都要求同源：浏览器跨站发起的 POST 一定带 Origin，与 Host 不符
+即 403。这一条与"内网即信任"无关 —— 局域网里任何网页都能往 NAS 的 8787 端口发
+text/plain 的简单请求（不受预检拦截），只靠 IP 判断挡不住 CSRF。
+
 config.json 以只读挂载为主，接口不提供在线写配置，避免凭据与状态被 web 层污染。
 """
 from __future__ import annotations
 
 import hashlib
+import hmac
 import ipaddress
+import json
 import os
 import re
 import threading
 import time
 import uuid
+from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from core.config import load_config
@@ -26,12 +39,55 @@ from core.state import StateStore
 from utils.logging import get_logger
 
 log = get_logger("webui")
-app = FastAPI(title="sparkflow-nas", version="0.1.0")
+
+APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _read_version() -> str:
+    """版本号以 app/VERSION 为准（构建时随源码进镜像）。"""
+    try:
+        with open(os.path.join(APP_ROOT, "VERSION"), encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    """进程启动时补计统计事件（install / update）并拉起静默上报线程。"""
+    from core import stats
+
+    stats.on_startup()
+    yield
+
+
+app = FastAPI(title="sparkflow-nas", version=_read_version() or "0.0.0", lifespan=_lifespan)
 
 # 火花抓取是长任务（起浏览器+滚动，30s~2min）。同步 HTTP 会被中间网络层
 # 重置（前端报 Failed to fetch），改成：POST 起任务立即返回 jobId，前端轮询。
 _streak_jobs: dict[str, dict] = {}
 _streak_jobs_lock = threading.Lock()
+STREAK_JOB_TTL = 3600.0  # 已完成的任务保留 1 小时，供 F5 后恢复与轮询收尾
+
+
+def _job_update(job_id: str, **fields) -> None:
+    """统一在锁内更新任务字典：worker 线程写、接口线程读，不加锁会读到半更新状态。"""
+    with _streak_jobs_lock:
+        job = _streak_jobs.get(job_id)
+        if job is not None:
+            job.update(fields)
+
+
+def _prune_streak_jobs(now: float | None = None) -> None:
+    """清掉早已结束的任务，避免字典随使用无限增长（旧实现只增不减）。"""
+    now = time.time() if now is None else now
+    with _streak_jobs_lock:
+        stale = [
+            jid for jid, job in _streak_jobs.items()
+            if job.get("finishedAt") and now - float(job["finishedAt"]) > STREAK_JOB_TTL
+        ]
+        for jid in stale:
+            _streak_jobs.pop(jid, None)
 
 
 def _run_streak_job(job_id: str, account_id: str) -> None:
@@ -39,18 +95,21 @@ def _run_streak_job(job_id: str, account_id: str) -> None:
     from core.douyin import client
     from core.douyin.session import open_browser
 
-    job = _streak_jobs[job_id]
     try:
         with open_browser(account_id, headless=False) as ctx:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            _job_update(job_id, stage="im", detail="正在打开私信页，校验登录态…")
             state = client.open_im(page)
             if state.state != "logged_in":
-                job.update(status="error", error="need_login", detail=state.detail)
+                _job_update(job_id, status="error", stage="error", error="need_login", detail=state.detail)
                 return
-            job["detail"] = "已登录，正在滚动抓取全部会话…"
+            _job_update(job_id, stage="scroll", detail="已登录，正在滚动抓取全部会话…")
             rows = client.collect_all_conversations(page)
-        job.update(
+        _job_update(
+            job_id,
             status="done",
+            stage="done",
+            detail=f"读取完成，共 {len(rows)} 个会话",
             conversations=[
                 {"name": r["name"], "days": r["streak"].days, "lit": r["streak"].lit}
                 for r in rows
@@ -59,9 +118,118 @@ def _run_streak_job(job_id: str, account_id: str) -> None:
         log.info("火花抓取完成 job=%s 会话数=%d", job_id, len(rows))
     except Exception as exc:  # noqa: BLE001
         log.exception("火花抓取失败 job=%s", job_id)
-        job.update(status="error", error=type(exc).__name__, detail=str(exc))
+        # 原文只进日志：Playwright 的异常常带本机路径与页面 URL，不该推到浏览器。
+        _job_update(
+            job_id, status="error", stage="error",
+            error=type(exc).__name__, detail="读取失败，详情见「运行日志」",
+        )
     finally:
-        job["finishedAt"] = time.time()
+        _job_update(job_id, finishedAt=time.time())
+
+
+# 「立即执行」与火花抓取是同一类长任务：起浏览器逐目标发送，几分钟量级。
+# 旧实现同步等结果，请求会在中间网络层被掐断（前端只看到 Failed to fetch，
+# 服务端其实还在跑），用户以为失败又点一次，就把同一天的目标重复发。
+# 现在同样改成：立刻返回 jobId，前端轮询；同一时刻只允许一个执行任务，
+# 重复点击直接复用正在跑的那个。
+_run_jobs: dict[str, dict] = {}
+_run_jobs_lock = threading.Lock()
+RUN_JOB_TTL = 3600.0
+# 单轮执行的最长等待：超过后把任务标记为超时并通知 worker 在下一个目标间隙收工。
+# Playwright 卡在页面动作里时无法强杀线程，但前端必须能脱离「执行中…」死等。
+RUN_JOB_TIMEOUT = float(os.getenv("SPARKFLOW_RUN_TIMEOUT_SECONDS", "900"))
+_run_cancel_events: dict[str, threading.Event] = {}
+
+
+def _run_job_update(job_id: str, **fields) -> None:
+    with _run_jobs_lock:
+        job = _run_jobs.get(job_id)
+        if job is not None:
+            job.update(fields)
+
+
+def _run_job_snapshot(job_id: str) -> dict | None:
+    with _run_jobs_lock:
+        job = _run_jobs.get(job_id)
+        return dict(job) if job else None
+
+
+def _run_job_finish(job_id: str, **fields) -> None:
+    """worker 收尾写终态：若轮询已先判超时，就不要把 timeout 覆盖成别的。"""
+    with _run_jobs_lock:
+        job = _run_jobs.get(job_id)
+        if job is not None and job.get("status") == "running":
+            job.update(fields)
+
+
+def _prune_run_jobs(now: float | None = None) -> None:
+    now = time.time() if now is None else now
+    with _run_jobs_lock:
+        stale = [
+            jid for jid, job in _run_jobs.items()
+            if job.get("finishedAt") and now - float(job["finishedAt"]) > RUN_JOB_TTL
+        ]
+        for jid in stale:
+            _run_jobs.pop(jid, None)
+            _run_cancel_events.pop(jid, None)
+
+
+def _expire_run_job_if_needed(job_id: str, now: float | None = None) -> None:
+    """轮询时调用：跑太久还没结束就置为 timeout，并置位取消事件。
+
+    这样即便 worker 线程真的卡死在浏览器调用里，前端也能拿到终态并解锁按钮，
+    下一个目标开始前 worker 会看到取消信号自行收工。
+    """
+    now = time.time() if now is None else now
+    with _run_jobs_lock:
+        job = _run_jobs.get(job_id)
+        if job is None or job.get("status") != "running":
+            return
+        if now - float(job["startedAt"]) < RUN_JOB_TIMEOUT:
+            return
+        job["status"] = "timeout"
+        job["detail"] = "执行超时，已停止后续目标；详情见「运行日志」"
+        job["finishedAt"] = now
+    ev = _run_cancel_events.get(job_id)
+    if ev is not None:
+        ev.set()
+    log.warning("手动执行超时 job=%s（%.0fs）", job_id, RUN_JOB_TIMEOUT)
+
+
+def _execute_run_job(job_id: str, force: bool) -> None:
+    cancel_ev = _run_cancel_events.get(job_id) or threading.Event()
+    try:
+        config = load_config()
+        outcomes = run_tasks(config, force=force, should_cancel=cancel_ev.is_set)
+        if cancel_ev.is_set():
+            # 被取消/超时：已完成的目标保留在结果里，但明确告诉用户这轮没跑完。
+            _run_job_finish(
+                job_id,
+                status="cancelled",
+                outcomes=outcomes,
+                detail="已停止本轮执行（已发送的不回滚）",
+            )
+            log.info("手动执行被取消 job=%s", job_id)
+        else:
+            _run_job_finish(
+                job_id,
+                status="done",
+                outcomes=outcomes,
+                detail=f"完成，共处理 {len(outcomes)} 个账号",
+            )
+            log.info("手动执行完成 job=%s", job_id)
+    except Exception as exc:  # noqa: BLE001
+        # 异常原文只进服务端日志：里面可能带浏览器路径、页面 URL、甚至令牌片段，
+        # 直接回给前端等于把内部细节送到浏览器。前端只需要知道"失败，去看日志"。
+        log.exception("手动触发失败 job=%s", job_id)
+        _run_job_finish(
+            job_id, status="error", error=type(exc).__name__,
+            detail="执行失败，详情见「运行日志」",
+        )
+    finally:
+        _run_job_update(job_id, finishedAt=time.time())
+
+
 BASE = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(BASE, "static")
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -92,22 +260,96 @@ def _trusted_host(host: str | None) -> bool:
     return any(addr in net for net in TRUSTED_NETS)
 
 
+AUTH_COOKIE = "sparkflow_auth"
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def _ui_token() -> str:
+    return os.getenv("SPARKFLOW_UI_TOKEN", "").strip()
+
+
+def _cookie_token(token: str) -> str:
+    """cookie 里放 token 的 HMAC，而不是 token 本身：换 token 后旧 cookie 立即失效。"""
+    return hmac.new(token.encode("utf-8"), b"sparkflow-ui-v1", hashlib.sha256).hexdigest()
+
+
 def _authorized(request: Request) -> bool:
-    token = os.getenv("SPARKFLOW_UI_TOKEN", "").strip()
+    token = _ui_token()
     if not token:
         # 想从公网访问就必须设 token，否则就该挂到反向代理/内网里
         return request.client is not None and _trusted_host(request.client.host)
     auth = request.headers.get("authorization", "")
-    return auth == f"Bearer {token}"
+    if auth and hmac.compare_digest(auth, f"Bearer {token}"):
+        return True
+    cookie = request.cookies.get(AUTH_COOKIE, "")
+    return bool(cookie) and hmac.compare_digest(cookie, _cookie_token(token))
+
+
+def _same_origin(request: Request) -> bool:
+    """写操作必须来自控制台自己。
+
+    浏览器跨站 POST（含 form / text/plain 这类"简单请求"）一定带 Origin，
+    与 Host 不符就是 CSRF；没有 Origin 的（curl、同源导航）退一步看 Sec-Fetch-Site。
+    """
+    headers = getattr(request, "headers", None) or {}
+    origin = headers.get("origin")
+    if origin:
+        if origin == "null":  # 沙箱 iframe / file:// 页面
+            return False
+        try:
+            host = urlsplit(origin).netloc.lower()
+        except ValueError:
+            return False
+        return bool(host) and host == (headers.get("host", "") or "").lower()
+    site = (headers.get("sec-fetch-site") or "").lower()
+    return site in ("", "same-origin", "none")
 
 
 def _guard(request: Request) -> None:
     if not _authorized(request):
         raise HTTPException(status_code=401, detail="未授权")
+    method = getattr(request, "method", "GET")
+    if method not in SAFE_METHODS and not _same_origin(request):
+        raise HTTPException(status_code=403, detail="拒绝跨站请求")
+
+
+_LOGIN_PAGE = """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<title>火花管家 · 需要访问令牌</title>
+<style>body{font:15px/1.7 -apple-system,"PingFang SC",sans-serif;background:#1b1410;
+color:#f2e7dc;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}
+div{max-width:520px;padding:28px 32px;border:1px solid rgba(255,255,255,.12);border-radius:14px}
+code{background:rgba(255,255,255,.08);padding:2px 6px;border-radius:5px}</style>
+<div><h3 style="margin:0 0 12px">需要访问令牌</h3>
+<p>这个控制台开启了访问令牌。请在地址后面加上 <code>?token=你的令牌</code> 打开一次，
+浏览器会记住它；之后正常访问即可。</p>
+<p style="opacity:.6">令牌通过环境变量 <code>SPARKFLOW_UI_TOKEN</code> 设置。</p></div></html>"""
 
 
 @app.get("/")
-def index():
+def index(request: Request):
+    # 控制台首页被访问 = 用户真的在用，按天记一次匿名活跃（幂等，失败不影响返回）
+    from core import stats
+
+    token = _ui_token()
+    if token:
+        given = request.query_params.get("token", "").strip()
+        if given and hmac.compare_digest(given, token):
+            # 用 ?token= 换一个 cookie 后跳回干净地址，后续请求（含二维码图片）
+            # 都靠 cookie 自动带凭据，不需要把 token 留在地址栏或图片 URL 上。
+            resp = RedirectResponse(url="/", status_code=303)
+            resp.set_cookie(
+                AUTH_COOKIE,
+                _cookie_token(token),
+                max_age=30 * 24 * 3600,
+                httponly=True,
+                samesite="lax",
+                path="/",
+            )
+            stats.on_ui_open()
+            return resp
+        if not _authorized(request):
+            return HTMLResponse(_LOGIN_PAGE, status_code=401)
+    stats.on_ui_open()
     return FileResponse(os.path.join(STATIC, "index.html"))
 
 
@@ -133,6 +375,40 @@ def status(request: Request):
         "accountList": accounts,
         "targets": len(config["targets"]),
     }
+
+
+@app.get("/api/about")
+def about(request: Request):
+    """关于页：版本、使用说明、更新记录与署名（文案在 app/about.json）。"""
+    _guard(request)
+    data: dict = {}
+    try:
+        with open(os.path.join(APP_ROOT, "about.json"), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        log.warning("about.json 缺失或格式错误，返回最小信息")
+    if not isinstance(data, dict):
+        data = {}
+    data["version"] = _read_version()
+    data.setdefault("name", "火花管家")
+    data.setdefault("code", "SPARKKEEPER")
+
+    # 赞赏：只有赞赏码图片确实存在才下发 available，前端据此决定是否显示入口。
+    # 缺图时不渲染按钮，也不出现空弹窗——宁可不提，也不留个点了没反应的按钮。
+    sup = data.get("support")
+    if not isinstance(sup, dict):
+        sup = {}
+    image = os.path.basename(str(sup.get("image") or "reward.png"))
+    data["support"] = {
+        "available": os.path.isfile(os.path.join(STATIC, image)),
+        "image": "/static/" + image,
+        "entry": sup.get("entry", ""),
+        "lead": sup.get("lead", ""),
+        "title": sup.get("title", "赞赏作者"),
+        "text": sup.get("text", ""),
+        "hint": sup.get("hint", ""),
+    }
+    return data
 
 
 @app.get("/api/scheduler")
@@ -164,6 +440,23 @@ def scheduler_status(request: Request):
     }
 
 
+LABEL_MAX = 32
+
+
+def _clean_label(raw: object) -> str:
+    """账号名净化：去掉控制符与零宽字符、压缩空白、限长。
+
+    账号名会进下拉框、日志与通知正文；不设上限能塞进去几 MB，带零宽字符时
+    页面上看起来是空的但实际非空，删除确认框里也认不出来是谁。
+    """
+    s = str(raw or "")
+    # 换行/制表先变空格，避免 "a\nb" 被直接粘成 "ab"
+    s = "".join(" " if ch in "\r\n\t" else ch for ch in s)
+    s = "".join(ch for ch in s if ch.isprintable())
+    s = re.sub(r"\s+", " ", s).strip()
+    return s[:LABEL_MAX].rstrip()
+
+
 @app.post("/api/accounts")
 async def create_account(request: Request):
     """新建一个抖音账号。
@@ -180,7 +473,7 @@ async def create_account(request: Request):
         body = await request.json()
     except Exception:  # noqa: BLE001
         body = {}
-    label = str((body or {}).get("label") or "").strip() or "抖音主号"
+    label = _clean_label((body or {}).get("label")) or "抖音主号"
 
     workers = config.setdefault("workers", {})
     if "douyin" not in workers:
@@ -215,33 +508,66 @@ def _account_or_404(config: dict, account_id: str) -> dict:
 
 @app.delete("/api/accounts/{account_id}")
 async def delete_account(account_id: str, request: Request):
-    """删除账号，同时清掉只被它引用的目标好友（避免孤儿目标每天被调度跳过）。"""
+    """删除账号：配置、专属好友、登录态（profile）与发送记录一起清掉。
+
+    旧版只改配置不动 profile，界面上写"登录态会一并移除"但盘上 Cookie 还在，
+    用户以为删干净了，实际上换个同 id 的账号就能复用登录态。
+    """
     _guard(request)
     from core.config import save_config
+    from core.douyin.session import account_lock, profile_path, remove_profile
 
     config = load_config()
-    acc = _account_or_404(config, account_id)
-    if acc.get("worker") == "douyin" and account_id == "douyin-main":
-        # 允许删除，但没有抖音账号时控制台没法登录，提示交给前端确认框
-        pass
-    config["accounts"] = [a for a in config["accounts"] if a.get("id") != account_id]
+    _account_or_404(config, account_id)
 
-    removed_targets: list[str] = []
-    other_refs = {
-        t for a in config["accounts"] if isinstance(a, dict)
-        for t in (a.get("targets") or [])
+    had_profile = profile_path(account_id).exists()
+    removed_profile = False
+    try:
+        # 扫码/抓取进行中时不能删：profile 正被 Chromium 占用，硬删会留半截目录。
+        with account_lock(account_id, wait=0):
+            removed_profile = remove_profile(account_id)
+
+            config["accounts"] = [a for a in config["accounts"] if a.get("id") != account_id]
+
+            removed_targets: list[str] = []
+            other_refs = {
+                t for a in config["accounts"] if isinstance(a, dict)
+                for t in (a.get("targets") or [])
+            }
+            kept: list[dict] = []
+            # 去重：旧配置里同一 target 可能有多份（同 id），顺手合并
+            seen_ids: set[str] = set()
+            for t in config["targets"]:
+                if not isinstance(t, dict) or not t.get("id"):
+                    continue
+                tid = str(t["id"])
+                if tid in seen_ids:
+                    continue
+                if tid not in other_refs:
+                    removed_targets.append(tid)
+                    continue
+                seen_ids.add(tid)
+                kept.append(t)
+            config["targets"] = kept
+
+            save_config(config)
+    except RuntimeError:
+        raise HTTPException(status_code=409, detail="该账号正在扫码或抓取，请等当前操作结束后再删")
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.exception("删除账号 %s 失败", account_id)
+        raise HTTPException(status_code=500, detail=f"删除失败：{exc}") from exc
+
+    purged = StateStore().purge_account(account_id)
+    log.info("删除账号 id=%s，移除目标 %s，登录态%s，历史 %d 条",
+             account_id, removed_targets, "已清" if removed_profile else "本就不存在", purged)
+    return {
+        "ok": True,
+        "id": account_id,
+        "removedTargets": removed_targets,
+        "removedProfile": bool(removed_profile or had_profile),
     }
-    kept: list[dict] = []
-    for t in config["targets"]:
-        if isinstance(t, dict) and t.get("id") not in other_refs:
-            removed_targets.append(str(t.get("id")))
-            continue
-        kept.append(t)
-    config["targets"] = kept
-
-    save_config(config)
-    log.info("删除账号 id=%s，随之移除目标 %s", account_id, removed_targets)
-    return {"ok": True, "id": account_id, "removedTargets": removed_targets}
 
 
 def _targets_of(config: dict, account_id: str) -> list[dict]:
@@ -331,35 +657,40 @@ async def save_settings(request: Request, account_id: str):
     for a in config["accounts"]:
         if a.get("id") != account_id:
             other_ids.update(a.get("targets") or [])
-    kept = [t for t in config["targets"] if isinstance(t, dict) and t.get("id") in other_ids]
+    kept = {
+        str(t["id"]): t
+        for t in config["targets"]
+        if isinstance(t, dict) and t.get("id") and t.get("id") in other_ids
+    }
 
-    # 重建本账号目标。id 用好友名哈希，保证同名好友 id 稳定、历史连续
-    new_targets: list[dict] = []
+    # 重建本账号目标。id 用好友名哈希，保证同名好友 id 稳定、历史连续。
+    # 关键：两个账号选了同一个好友时，id 相同 —— 必须覆盖而不是追加，
+    # 否则每次保存都会多一条，配置无限膨胀且同一好友被发两次（2026-12-05 实测）。
+    merged = dict(kept)
     new_ids: list[str] = []
     seen: set[str] = set()
     for item in body.get("targets") or []:
         if not isinstance(item, dict):
             continue
-        friend = str(item.get("friend") or "").strip()
+        friend = _clean_label(item.get("friend"))[:64]
         if not friend or friend in seen:
             continue
         seen.add(friend)
         tid = "dy-" + hashlib.md5(friend.encode("utf-8")).hexdigest()[:10]
-        text = str(item.get("text") or "").strip()
-        new_targets.append(
-            {
-                "id": tid,
-                "label": friend,
-                "enabled": True,
-                "payload": {"friend": friend, "text": text},
-            }
-        )
+        text = str(item.get("text") or "").strip()[:200]
+        merged[tid] = {
+            "id": tid,
+            "label": friend,
+            "enabled": True,
+            "payload": {"friend": friend, "text": text},
+        }
         new_ids.append(tid)
-    config["targets"] = kept + new_targets
+    config["targets"] = list(merged.values())
 
     acc = _account_or_404(config, account_id)
     acc["targets"] = new_ids
-    acc["enabled"] = bool(body.get("enabled", False))
+    # 请求里没带 enabled 时保持原值：旧实现默认 False，前端漏字段就把自动续火花静默关了
+    acc["enabled"] = bool(body["enabled"]) if "enabled" in body else bool(acc.get("enabled", True))
     # 总闸常开，由账号级开关控制；避免关一个账号把全局调度也停了
     config["dispatch"]["enabled"] = True
 
@@ -373,7 +704,7 @@ async def save_settings(request: Request, account_id: str):
     # 配置文件与运行时语义打架（2026-12-04 现场排查）。
     config["dispatch"].pop("window", None)  # 清掉旧版窗口字段
 
-    default_text = str(body.get("defaultText") or "").strip() or "在"
+    default_text = str(body.get("defaultText") or "").strip()[:200] or "在"
     dw = config.setdefault("workers", {}).setdefault("douyin", {})
     dw["messages"] = [default_text]
 
@@ -403,13 +734,16 @@ def _mask_secret(value: str) -> str:
 @app.get("/api/notifications")
 def get_notifications(request: Request):
     _guard(request)
+    from core import secrets
+
     config = load_config()
     n = config.get("notifications") or {}
     channels = n.get("channels") or {}
     bark = channels.get("bark") or {}
     webhook = channels.get("webhook") or {}
-    bark_key = str(bark.get("deviceKey") or "")
-    webhook_url = str(webhook.get("url") or "")
+    # 凭据在 var/secrets.json（0600）里，配置里只有非敏感项；旧配置的残留值兜底读取
+    bark_key = secrets.get("bark", "deviceKey") or str(bark.get("deviceKey") or "")
+    webhook_url = secrets.get("webhook", "url") or str(webhook.get("url") or "")
     return {
         "enabled": bool(n.get("enabled", False)),
         "events": list(n.get("events") or []),
@@ -432,6 +766,7 @@ def get_notifications(request: Request):
 @app.post("/api/notifications")
 async def save_notifications(request: Request):
     _guard(request)
+    from core import secrets
     from core.config import save_config
 
     config = load_config()
@@ -450,18 +785,29 @@ async def save_notifications(request: Request):
     allowed_events = {"task.completed", "task.failed", "patrol.failed", "daily.summary"}
     n["events"] = [e for e in (body.get("events") or []) if e in allowed_events]
 
-    bark["enabled"] = bool((body.get("bark") or {}).get("enabled", False))
-    bark["baseUrl"] = str((body.get("bark") or {}).get("baseUrl") or "").strip()
-    bark["group"] = str((body.get("bark") or {}).get("group") or "sparkkeeper").strip()
-    bark["level"] = str((body.get("bark") or {}).get("level") or "active").strip()
-    new_key = str((body.get("bark") or {}).get("deviceKey") or "").strip()
-    if new_key and "•" not in new_key:
-        bark["deviceKey"] = new_key
+    bark_in = body.get("bark") or {}
+    bark["enabled"] = bool(bark_in.get("enabled", False))
+    bark["baseUrl"] = str(bark_in.get("baseUrl") or "").strip()
+    bark["group"] = str(bark_in.get("group") or "sparkkeeper").strip()[:40]
+    bark["level"] = str(bark_in.get("level") or "active").strip()[:20]
 
-    webhook["enabled"] = bool((body.get("webhook") or {}).get("enabled", False))
-    new_url = str((body.get("webhook") or {}).get("url") or "").strip()
-    if new_url and "•" not in new_url:
-        webhook["url"] = new_url
+    webhook_in = body.get("webhook") or {}
+    webhook["enabled"] = bool(webhook_in.get("enabled", False))
+
+    for ch, key, raw in (
+        ("bark", "deviceKey", bark_in.get("deviceKey")),
+        ("webhook", "url", webhook_in.get("url")),
+    ):
+        value = str(raw or "").strip()
+        if not value or "•" in value:
+            continue  # 空值或仍是掩码（用户没改）→ 保留原凭据
+        if not value.startswith(("http://", "https://")) and key == "url":
+            raise HTTPException(status_code=400, detail="Webhook 地址必须以 http:// 或 https:// 开头")
+        secrets.put(ch, key, value)
+
+    # 凭据不落 config.json：旧版本写在这里的字段顺手删掉
+    for ch, key in (("bark", "deviceKey"), ("webhook", "url")):
+        (channels.get(ch) or {}).pop(key, None)
 
     save_config(config)
     log.info("通知设置已保存 enabled=%s events=%s", n["enabled"], n["events"])
@@ -603,14 +949,61 @@ def logs(request: Request, limit: int = 30):
 
 @app.post("/api/run")
 def trigger(request: Request, force: bool = False):
+    """起一轮执行，立即返回 jobId；进度/结果用 /api/run/status/{jobId} 轮询。"""
     _guard(request)
-    config = load_config()
-    try:
-        outcomes = run_tasks(config, force=force)
-    except Exception as exc:
-        log.exception("手动触发失败")
-        return JSONResponse(status_code=500, content={"error": type(exc).__name__})
-    return {"outcomes": outcomes}
+    _prune_run_jobs()
+    with _run_jobs_lock:
+        for jid, job in _run_jobs.items():
+            if job.get("status") == "running":
+                # 已经在跑：复用，不再起第二个浏览器——否则同一天的目标会被并发发两次。
+                return {"jobId": jid, "status": "running", "reused": True}
+        job_id = uuid.uuid4().hex
+        _run_jobs[job_id] = {
+            "id": job_id,
+            "status": "running",
+            "force": force,
+            "startedAt": time.time(),
+            "detail": "正在执行…",
+        }
+        _run_cancel_events[job_id] = threading.Event()
+    threading.Thread(target=_execute_run_job, args=(job_id, force), daemon=True).start()
+    return {
+        "jobId": job_id, "status": "running", "reused": False,
+        "timeoutSeconds": int(RUN_JOB_TIMEOUT),
+    }
+
+
+@app.get("/api/run/status/{job_id}")
+def run_status(request: Request, job_id: str):
+    _guard(request)
+    _prune_run_jobs()
+    _expire_run_job_if_needed(job_id)
+    snapshot = _run_job_snapshot(job_id)
+    if snapshot is None:
+        raise HTTPException(status_code=404, detail="任务不存在或已过期")
+    return snapshot
+
+
+@app.post("/api/run/cancel/{job_id}")
+def cancel_run(request: Request, job_id: str):
+    """放弃本轮执行：置位取消信号，worker 在下一个目标间隙收工。
+
+    不做线程强杀——Playwright 正卡在页面动作里时强杀会留下半写状态库和僵尸浏览器；
+    协作式取消保证已发送的记录完整，且前端能立刻拿到终态、按钮解锁。
+    """
+    _guard(request)
+    with _run_jobs_lock:
+        job = _run_jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="任务不存在或已过期")
+        if job.get("status") == "running":
+            job["status"] = "cancelled"
+            job["detail"] = "已停止本轮执行（已发送的不回滚）"
+            job["finishedAt"] = time.time()
+        ev = _run_cancel_events.get(job_id)
+    if ev is not None:
+        ev.set()
+    return {"ok": True, "jobId": job_id, "status": job.get("status")}
 
 
 # ---------------------------------------------------------------- 抖音登录
@@ -743,6 +1136,7 @@ def douyin_streaks_start(request: Request, account_id: str):
     同步长请求会被中间网络层重置（前端 Failed to fetch），必须异步化。
     """
     _guard(request)
+    _prune_streak_jobs()
     with _streak_jobs_lock:
         # 同一账号已有在跑的任务就复用，避免重复起浏览器抢 profile
         running = next(
@@ -755,18 +1149,27 @@ def douyin_streaks_start(request: Request, account_id: str):
             None,
         )
         if running:
-            return {"jobId": running, "status": "running"}
+            return {
+                "jobId": running,
+                "status": "running",
+                "startedAt": _streak_jobs[running].get("startedAt"),
+            }
         job_id = uuid.uuid4().hex[:12]
         _streak_jobs[job_id] = {
             "accountId": account_id,
             "status": "pending",
+            "stage": "browser",
             "detail": "正在启动浏览器…",
             "startedAt": time.time(),
         }
     threading.Thread(
         target=_run_streak_job, args=(job_id, account_id), daemon=True
     ).start()
-    return {"jobId": job_id, "status": "pending"}
+    return {
+        "jobId": job_id,
+        "status": "pending",
+        "startedAt": _streak_jobs[job_id].get("startedAt"),
+    }
 
 
 @app.get("/api/douyin/streaks/job/{job_id}")
@@ -778,6 +1181,31 @@ def douyin_streaks_job(request: Request, job_id: str):
         if not job:
             return JSONResponse(status_code=404, content={"error": "job_not_found"})
         return dict(job)
+
+
+@app.get("/api/douyin/streaks/last")
+def douyin_streaks_last(request: Request):
+    """最近一次成功的火花抓取结果。
+
+    结果只在 Web 进程内存里，页面刷新（F5）后靠这个接口恢复总览与列表，
+    否则刚读到的火花数一刷新就变回「点刷新读取」。容器重启后自然失效。
+    注意：本路由必须注册在 /api/douyin/streaks/{account_id} 之前，否则会被它吃掉。
+    """
+    _guard(request)
+    with _streak_jobs_lock:
+        done = [
+            job for job in _streak_jobs.values()
+            if job.get("status") == "done" and isinstance(job.get("conversations"), list)
+        ]
+        if not done:
+            return {"found": False}
+        job = max(done, key=lambda j: j.get("finishedAt") or 0)
+        return {
+            "found": True,
+            "accountId": job.get("accountId"),
+            "finishedAt": job.get("finishedAt"),
+            "conversations": job.get("conversations"),
+        }
 
 
 @app.get("/api/douyin/streaks/{account_id}")
@@ -798,9 +1226,11 @@ def douyin_streaks(request: Request, account_id: str):
                 )
             rows = client.collect_all_conversations(page)
     except Exception as exc:  # noqa: BLE001
+        # 兼容用的同步旧接口：异常原文只写日志，不回前端（可能含路径/URL/令牌片段）。
         log.exception("读取火花状态失败")
         return JSONResponse(
-            status_code=500, content={"error": type(exc).__name__, "detail": str(exc)}
+            status_code=500,
+            content={"error": type(exc).__name__, "detail": "读取失败，详情见运行日志"},
         )
 
     return {

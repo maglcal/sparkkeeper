@@ -101,3 +101,33 @@ def test_healthy_config_untouched(script, tmp_path, monkeypatch):
     assert script.main() == 0
     assert json.loads(p.read_text(encoding="utf-8")) == good
     assert not list(tmp_path.glob("config.json.bak-*"))
+
+
+def test_empty_accounts_list_is_respected(script, tmp_path, monkeypatch):
+    """新装默认 / 用户主动删光账号：启动时不能再自动造一个账号出来。"""
+    p = tmp_path / "config.json"
+    cfg = {
+        "dispatch": {"enabled": True, "dailyTime": "09:00", "maxAttemptsPerDay": 3},
+        "patrol": {"enabled": True},
+        "accounts": [],
+        "targets": [],
+        "workers": {"douyin": {"enabled": True}},
+    }
+    p.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setenv("SPARKFLOW_CONFIG_FILE", str(p))
+
+    assert script.main() == 0
+    data = json.loads(p.read_text(encoding="utf-8"))
+    assert data["accounts"] == [], "空账号数组必须保持为空，由用户自己新建"
+    assert data["targets"] == []
+
+
+def test_bundled_template_ships_no_account():
+    """安装包里的默认配置不能内置账号/好友占位。"""
+    from core.config import _validate  # noqa: PLC0415
+
+    tpl_path = Path(__file__).resolve().parents[1] / "config.example.json"
+    tpl = json.loads(tpl_path.read_text(encoding="utf-8"))
+    assert tpl["accounts"] == [], "新装不应内置账号"
+    assert tpl["targets"] == [], "也不应内置示例好友"
+    _validate(tpl)

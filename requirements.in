@@ -1,0 +1,9 @@
+# 直接依赖（人读）。实际安装以 requirements.lock 为准（含全部传递依赖与 hash）。
+# 升级：改这里 -> 在 python:3.11-slim 里跑 scripts/lock-requirements.sh -> 提交 lock。
+fastapi==0.165.1
+uvicorn==0.55.0
+httpx==0.29.0
+pydantic==2.14.4
+# zoneinfo 在无系统 tzdata 的环境（Windows / 精简容器）必须靠这个包
+tzdata==2026.6
+playwright==1.65.3

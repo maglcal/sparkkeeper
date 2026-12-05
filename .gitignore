@@ -10,6 +10,8 @@ build/
 data/
 logs/
 config.json
+# 通知凭据（Bark key / Webhook 地址）单独存放，绝不入库
+secrets.json
 .env
 *.db
 *.db-wal
@@ -21,3 +23,4 @@ config.json
 local-test/
 tmp/
 tmp_*.png
+*.bak-glass

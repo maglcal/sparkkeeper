@@ -4,35 +4,157 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>火花管家 · 控制台</title>
+  <link rel="icon" href="/static/favicon.ico" sizes="any" />
+  <link rel="icon" type="image/png" href="/static/favicon.png" />
+  <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" />
+  <meta name="theme-color" content="#1a120a" />
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
-  <header>
-    <h1><span class="flame">🔥</span> 火花管家</h1>
+
+  <!-- 背景暖色光斑：让磨砂玻璃有可折射/模糊的底色 -->
+  <div class="aurora a1"></div>
+  <div class="aurora a2"></div>
+  <div class="aurora a3"></div>
+
+  <!-- 沙漠底景：真实沙丘照片（dune.jpg），上面压一层暖黑遮罩保证文字可读 -->
+  <div class="dune-bg" aria-hidden="true"></div>
+
+  <!-- 图标库（线性图标，双端共用） -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <symbol id="i-flame" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 22c4.4 0 7.5-3 7.5-7.2 0-3-1.6-5.6-4.2-7.3-.2 2-1.2 3.3-2.6 3.9C12.9 8.6 12 5.6 12 2c0 0-4.3 3-4.3 8.2 0 1 .2 1.9.5 2.7C6.9 15.1 7.5 16.3 7.5 17.6 7.5 20 9.6 22 12 22Z"/>
+    </symbol>
+    <symbol id="i-grid" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="3" y="3" width="7" height="7" rx="1.6"/><rect x="14" y="3" width="7" height="7" rx="1.6"/>
+      <rect x="3" y="14" width="7" height="7" rx="1.6"/><rect x="14" y="14" width="7" height="7" rx="1.6"/>
+    </symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="17" x2="20" y2="17"/>
+      <circle cx="9" cy="7" r="2.2"/><circle cx="16" cy="17" r="2.2"/>
+    </symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9Z"/><path d="M10 21h4"/>
+    </symbol>
+    <symbol id="i-user" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="12" cy="8" r="3.6"/><path d="M4.5 21c0-4 3.3-6.8 7.5-6.8s7.5 2.8 7.5 6.8"/>
+    </symbol>
+    <symbol id="i-list" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <line x1="9" y1="6" x2="20" y2="6"/><line x1="9" y1="12" x2="20" y2="12"/><line x1="9" y1="18" x2="20" y2="18"/>
+      <circle cx="4.5" cy="6" r="1"/><circle cx="4.5" cy="12" r="1"/><circle cx="4.5" cy="18" r="1"/>
+    </symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="12" cy="12" r="8.6"/><path d="M12 7v5.2l3.2 2"/>
+    </symbol>
+    <symbol id="i-play" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M8 5.5l10.5 6.5L8 18.5v-13Z"/>
+    </symbol>
+    <symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M5 12.5l4.5 4.5L19 7.5"/>
+    </symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 20h16"/><rect x="6" y="11" width="3" height="9" rx="1"/><rect x="11" y="6" width="3" height="14" rx="1"/><rect x="16" y="14" width="3" height="6" rx="1"/>
+    </symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M13 2 4 13h6l-1 9 9-11h-6l1-9Z"/>
+    </symbol>
+    <symbol id="i-cog" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="12" cy="12" r="3.2"/>
+      <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6h.09A1.7 1.7 0 0 0 10 3.05V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15 4.6a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9v.09a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1Z"/>
+    </symbol>
+    <symbol id="i-info" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="12" cy="12" r="8.6"/><path d="M12 11v5.4"/><circle cx="12" cy="7.7" r="0.9" fill="currentColor" stroke="none"/>
+    </symbol>
+    <symbol id="i-pen" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 20l3.4-.8L19 7.6a1.9 1.9 0 0 0 0-2.7l-.9-.9a1.9 1.9 0 0 0-2.7 0L3.8 15.6 3 19l1-.3Z"/>
+      <path d="M14.5 5.5l4 4"/>
+    </symbol>
+  </svg>
+
+  <!-- ===== 桌面端侧边导航 ===== -->
+  <aside class="side-nav">
+    <div class="brand">
+      <div class="logo"><svg><use href="#i-flame"/></svg></div>
+      <div><div class="bt">火花管家</div><div class="bs">SPARKKEEPER</div></div>
+    </div>
+    <nav class="side-groups">
+      <div class="nav-group">
+        <div class="nav-gt">工作台</div>
+        <a class="nav-item active" data-view="overview"><svg><use href="#i-grid"/></svg>总览</a>
+        <a class="nav-item glassy" data-view="streaks"><svg><use href="#i-flame"/></svg>火花状态</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-gt">自动化</div>
+        <a class="nav-item glassy" data-view="settings"><svg><use href="#i-sliders"/></svg>续火花设置</a>
+        <a class="nav-item glassy" data-view="notify"><svg><use href="#i-bell"/></svg>通知设置</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-gt">管理</div>
+        <a class="nav-item glassy" data-view="accounts"><svg><use href="#i-user"/></svg>账号管理</a>
+        <a class="nav-item glassy" data-view="run"><svg><use href="#i-play"/></svg>立即执行</a>
+        <a class="nav-item glassy" data-view="history"><svg><use href="#i-list"/></svg>最近记录</a>
+        <a class="nav-item glassy" data-view="logs"><svg><use href="#i-bolt"/></svg>运行日志</a>
+        <a class="nav-item glassy" data-view="about"><svg><use href="#i-info"/></svg>关于</a>
+      </div>
+    </nav>
+    <div class="side-foot"><span class="dot"></span><span>控制台</span><span class="ver" id="sideVer">v—</span></div>
+  </aside>
+
+  <!-- ===== 移动端顶栏 ===== -->
+  <header class="mobile-top">
+    <div class="mt-brand"><span class="mt-logo"><svg><use href="#i-flame"/></svg></span><span>火花管家</span></div>
     <span class="tag">抖音火花托管</span>
   </header>
 
   <main>
-    <section id="status" class="card">加载中…</section>
-    <section id="schedulerStatus" class="card">正在检查定时器状态…</section>
+    <section id="status" class="card status-line" data-view="overview">加载中…</section>
+    <section id="schedulerStatus" class="card status-line" data-view="overview">正在检查定时器状态…</section>
 
-    <section class="card">
-      <h2>账号</h2>
+    <section class="card" id="overviewCard" data-view="overview">
+      <h2><svg class="hicon"><use href="#i-grid"/></svg>总览 <span class="sub">当前账号与任务的总体情况</span></h2>
+      <div class="ov-grid">
+        <div class="ov-stat" id="ovAccounts">
+          <div class="ov-label"><svg class="bicon"><use href="#i-user"/></svg>账号</div>
+          <div class="ov-v"><b id="ovAccountsN">—</b><span class="ov-u">个</span></div>
+          <div class="ov-sub" id="ovAccountsSub">读取中…</div>
+        </div>
+        <div class="ov-stat" id="ovToday">
+          <div class="ov-label"><svg class="bicon"><use href="#i-check"/></svg>今日发送</div>
+          <div class="ov-v"><b id="ovTodayN">—</b><span class="ov-u">条</span></div>
+          <div class="ov-sub" id="ovTodaySub">读取中…</div>
+        </div>
+        <div class="ov-stat" id="ovTimer">
+          <div class="ov-label"><svg class="bicon"><use href="#i-clock"/></svg>定时器</div>
+          <div class="ov-v"><b id="ovTimerT">—</b></div>
+          <div class="ov-sub" id="ovTimerSub">读取中…</div>
+        </div>
+        <div class="ov-stat" id="ovStreak">
+          <div class="ov-label"><svg class="bicon"><use href="#i-flame"/></svg>最长火花</div>
+          <div class="ov-v"><b id="ovStreakD">—</b><span class="ov-u">天</span></div>
+          <div class="ov-sub" id="ovStreakSub">点「刷新火花状态」读取</div>
+        </div>
+      </div>
+      <div id="overviewHints" class="ov-hints"></div>
+    </section>
+
+    <section class="card" id="accountCard" data-view="accounts">
+      <h2><svg class="hicon"><use href="#i-user"/></svg>账号</h2>
       <div class="row">
         <select id="account"></select>
         <button id="newAccount" class="ghost">+ 新建账号</button>
         <button id="delAccount" class="ghost">删除当前账号</button>
-        <button id="login">扫码登录</button>
-        <button id="streaks" class="ghost">刷新火花状态</button>
+        <button id="login"><svg class="bicon"><use href="#i-flame"/></svg>扫码登录</button>
+        <button id="streaks" class="ghost"><svg class="bicon"><use href="#i-chart"/></svg>刷新火花状态</button>
         <span id="hint" class="hint"></span>
+        <span id="streakMini" class="hint streak-mini" hidden></span>
       </div>
       <p class="note">
         登录态保存在容器内的账号目录，扫一次可长期复用；失效时重新扫码覆盖即可。
       </p>
     </section>
 
-    <section class="card" id="settingsCard">
-      <h2>自动续火花设置 <span class="sub">由哪个账号 · 给哪些人 · 什么时间 · 发什么内容</span></h2>
+    <section class="card" id="settingsCard" data-view="settings">
+      <h2><svg class="hicon"><use href="#i-sliders"/></svg>自动续火花设置 <span class="sub">由哪个账号 · 给哪些人 · 什么时间 · 发什么内容</span></h2>
       <div id="accountSummary" class="summary"></div>
       <div id="settingsWarnings" class="warnings"></div>
 
@@ -45,7 +167,7 @@
       </div>
 
       <div class="setting-block">
-        <div class="block-title">执行时间 <span class="sub">每天一条消息即可点亮火花，无需重复发送</span></div>
+        <div class="block-title"><svg class="bicon"><use href="#i-clock"/></svg>执行时间 <span class="sub">每天一条消息即可点亮火花，无需重复发送</span></div>
         <div class="row">
           <label>每天 <input type="time" id="dailyTime" value="09:00" style="width:120px" /> 自动发送</label>
         </div>
@@ -53,7 +175,7 @@
       </div>
 
       <div class="setting-block">
-        <div class="block-title">发送内容 <span class="sub">未单独设置的好友使用默认内容</span></div>
+        <div class="block-title"><svg class="bicon"><use href="#i-bolt"/></svg>发送内容 <span class="sub">未单独设置的好友使用默认内容</span></div>
         <div class="row">
           <label>默认内容 <input type="text" id="defaultText" maxlength="60" style="width:220px" placeholder="在" /></label>
           <button id="saveContent" class="ghost" style="padding:6px 12px">保存默认内容</button>
@@ -62,7 +184,7 @@
       </div>
 
       <div class="setting-block">
-        <div class="block-title">续火花对象 <span class="sub">从下方火花状态里勾选，或在这里管理已选好友</span></div>
+        <div class="block-title"><svg class="bicon"><use href="#i-flame"/></svg>续火花对象 <span class="sub">从下方火花状态里勾选，或在这里管理已选好友</span></div>
         <div id="targetEditor">
           <div class="empty">加载中…</div>
         </div>
@@ -74,12 +196,30 @@
       </div>
     </section>
 
-    <section class="card">
-      <h2>火花状态 <span class="sub">直接读页面上的标识，不是本地推算</span></h2>
-      <p class="note">勾选好友后会加入上面的「续火花对象」；改完记得点「保存全部设置」。</p>
+    <section class="card" id="streaksCard" data-view="streaks">
+      <h2><svg class="hicon"><use href="#i-flame"/></svg>火花状态 <span class="sub">直接读页面上的标识，不是本地推算</span>
+        <button id="streaks2" type="button" class="h2-action"><svg class="bicon"><use href="#i-chart"/></svg>刷新火花状态</button>
+      </h2>
+      <p class="note">勾选好友后点「加入续火花对象」，再点同行的「保存全部设置」即生效。</p>
       <div class="row" style="margin-bottom:8px">
-        <button id="addChecked" class="ghost" style="padding:6px 12px">勾选加入续火花对象</button>
+        <button id="addChecked" class="ghost" style="padding:6px 12px">加入续火花对象</button>
+        <button id="saveSettings2" type="button" style="padding:6px 14px">保存全部设置</button>
         <span id="checkHint" class="hint"></span>
+      </div>
+      <!-- 抓取进度：点「刷新火花状态」后同步显示阶段 / 进度条 / 已用时，避免用户以为没反应 -->
+      <div class="streak-prog" id="streakProg" hidden>
+        <div class="sp-top">
+          <span class="sp-spin" aria-hidden="true"></span>
+          <span class="sp-now" id="spNow">正在启动浏览器…</span>
+          <span class="sp-time" id="spTime">0 秒</span>
+        </div>
+        <div class="sp-bar"><i id="spFill"></i></div>
+        <ol class="sp-steps" id="spSteps">
+          <li data-step="browser"><em></em>启动浏览器</li>
+          <li data-step="im"><em></em>打开私信页 · 校验登录</li>
+          <li data-step="scroll"><em></em>滚动抓取全部会话</li>
+          <li data-step="done"><em></em>读取完成</li>
+        </ol>
       </div>
       <table id="streakTable">
         <thead><tr><th style="width:36px">选</th><th>好友 / 会话</th><th>连续天数</th><th>状态</th></tr></thead>
@@ -87,8 +227,8 @@
       </table>
     </section>
 
-    <section class="card" id="notifyCard">
-      <h2>通知设置 <span class="sub">任务完成 / 失败 / 巡查异常推送到手机或 Webhook</span></h2>
+    <section class="card" id="notifyCard" data-view="notify">
+      <h2><svg class="hicon"><use href="#i-bell"/></svg>通知设置 <span class="sub">任务完成 / 失败 / 巡查异常推送到手机或 Webhook</span></h2>
       <div class="setting-block">
         <label class="switch-row">
           <input type="checkbox" id="notifyEnabled" />
@@ -129,29 +269,93 @@
       </div>
     </section>
 
-    <section class="card">
-      <h2>执行</h2>
+    <section class="card" id="runCard" data-view="run">
+      <h2><svg class="hicon"><use href="#i-play"/></svg>执行</h2>
       <div class="row">
-        <button id="run">立即执行一轮</button>
+        <button id="run"><svg class="bicon"><use href="#i-play"/></svg>立即执行一轮</button>
+        <button id="runCancel" class="ghost" hidden>放弃本轮</button>
         <label><input type="checkbox" id="force" /> 忽略时间点（当天已发也会再发一条）</label>
         <span id="msg" class="hint"></span>
       </div>
     </section>
 
-    <section class="card">
-      <h2>最近记录</h2>
+    <section class="card" id="historyCard" data-view="history">
+      <h2><svg class="hicon"><use href="#i-list"/></svg>最近记录</h2>
       <table id="history">
         <thead><tr><th>账号</th><th>目标</th><th>日期</th><th>状态</th><th>证据</th><th>详情</th></tr></thead>
         <tbody></tbody>
       </table>
     </section>
 
-    <section class="card">
-      <h2>运行日志 <span class="sub">程序最近做了什么，自动刷新</span></h2>
+    <section class="card" id="logCard" data-view="logs">
+      <h2><svg class="hicon"><use href="#i-bolt"/></svg>运行日志 <span class="sub">程序最近做了什么，自动刷新</span></h2>
       <div id="runLog" class="run-log"><div class="empty">加载中…</div></div>
+    </section>
+
+    <section class="card about-card" id="aboutCard" data-view="about">
+      <div class="about-head">
+        <div class="about-logo"><svg><use href="#i-flame"/></svg></div>
+        <div class="about-id">
+          <div class="about-name"><span id="aboutName">火花管家</span><span class="about-ver" id="aboutVer">—</span></div>
+          <div class="about-code" id="aboutCode">SPARKKEEPER</div>
+          <p class="about-tag" id="aboutTag"></p>
+        </div>
+      </div>
+      <p class="about-sum" id="aboutSum"></p>
+
+      <div class="about-sec">
+        <h3><svg class="bicon"><use href="#i-play"/></svg>怎么用</h3>
+        <ol class="about-steps" id="aboutSteps"><li class="empty">加载中…</li></ol>
+      </div>
+
+      <div class="about-sec">
+        <h3><svg class="bicon"><use href="#i-list"/></svg>更新信息</h3>
+        <div class="about-updates" id="aboutUpdates"><div class="empty">加载中…</div></div>
+      </div>
+
+      <!-- 署名与赞赏同一排：PC 端赞赏入口靠左、引句靠右；引句单行低调，破折号+作者名贴在引句右下角 -->
+      <div class="about-foot">
+        <div class="about-sign">
+          <svg class="sign-pen"><use href="#i-pen"/></svg>
+          <div class="sign-body">
+            <div class="sign-text" id="aboutSign"></div>
+            <div class="sign-name" id="aboutAuthor"></div>
+          </div>
+        </div>
+        <div class="about-thanks" id="aboutThanks" hidden>
+          <span class="thanks-lead" id="thanksLead">用得顺手的话，</span>
+          <button class="thanks-btn" id="rewardBtn" type="button">请我喝杯咖啡</button>
+        </div>
+      </div>
+      <p class="about-notice" id="aboutNotice"></p>
     </section>
   </main>
 
+  <!-- ===== 移动端底部导航 ===== -->
+  <nav class="bottom-nav">
+    <a class="tab active" data-tab="overview" data-view="overview"><svg><use href="#i-grid"/></svg>总览</a>
+    <a class="tab glassy" data-tab="streaks" data-view="streaks"><svg><use href="#i-flame"/></svg>火花</a>
+    <a class="tab glassy" data-tab="settings" data-view="settings"><svg><use href="#i-sliders"/></svg>设置</a>
+    <a class="tab glassy" data-tab="accounts" data-view="accounts"><svg><use href="#i-user"/></svg>我的</a>
+  </nav>
+
+  <!-- ===== 移动端子页切换条：每个 tab 内的独立页面切换（PC 端隐藏） ===== -->
+  <div class="chipbar" data-tab="streaks">
+    <button class="chip active" data-view="streaks">火花状态</button>
+    <button class="chip glassy" data-view="run">立即执行</button>
+    <button class="chip glassy" data-view="history">最近记录</button>
+  </div>
+  <div class="chipbar view-hidden" data-tab="settings">
+    <button class="chip active" data-view="settings">续火花设置</button>
+    <button class="chip glassy" data-view="notify">通知设置</button>
+  </div>
+  <div class="chipbar view-hidden" data-tab="accounts">
+    <button class="chip active" data-view="accounts">账号管理</button>
+    <button class="chip glassy" data-view="logs">运行日志</button>
+    <button class="chip glassy" data-view="about">关于</button>
+  </div>
+
+  <!-- 扫码弹窗（结构保持原样，JS 依赖 #qrImg 的父级 .qr-wrap 与 .code-row） -->
   <div id="qrModal" class="modal hidden">
     <div class="modal-box">
       <h3 id="qrTitle">用抖音 App 扫码登录</h3>
@@ -174,6 +378,144 @@
     </div>
   </div>
 
+  <!-- 赞赏弹窗：只在用户点入口后出现 -->
+  <div id="rewardModal" class="modal hidden">
+    <div class="modal-box reward-box">
+      <h3 id="rewardTitle">赞赏作者</h3>
+      <img id="rewardImg" alt="赞赏二维码" />
+      <p class="reward-cap" id="rewardText"></p>
+      <p class="reward-hint" id="rewardHint"></p>
+      <div class="row" style="justify-content: center;">
+        <button id="rewardClose" class="ghost">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <script src="/static/app.js"></script>
+
+  <!-- 视图切换：一个菜单项 = 一个独立页面（section 单一 data-view 归属；移动端 tab 内用 chipbar 切子页） -->
+  <script>
+  var VIEW_TAB = { overview:'overview', streaks:'streaks', run:'streaks', history:'streaks',
+                   settings:'settings', notify:'settings', accounts:'accounts', logs:'accounts', about:'accounts' };
+  function switchView(view) {
+    var cards = document.querySelectorAll('main > section[data-view]');
+    for (var i = 0; i < cards.length; i++) {
+      cards[i].classList.toggle('view-hidden', cards[i].getAttribute('data-view') !== view);
+    }
+    var tab = VIEW_TAB[view] || view;
+    var tabs = document.querySelectorAll('.bottom-nav .tab');
+    for (var i = 0; i < tabs.length; i++) {
+      var on = tabs[i].getAttribute('data-tab') === tab;
+      tabs[i].classList.toggle('active', on);
+      tabs[i].classList.toggle('glassy', !on);
+    }
+    var bars = document.querySelectorAll('.chipbar');
+    for (var i = 0; i < bars.length; i++) {
+      bars[i].classList.toggle('view-hidden', bars[i].getAttribute('data-tab') !== tab);
+    }
+    var chips = document.querySelectorAll('.chipbar .chip');
+    for (var i = 0; i < chips.length; i++) {
+      var on = chips[i].getAttribute('data-view') === view;
+      chips[i].classList.toggle('active', on);
+      chips[i].classList.toggle('glassy', !on);
+    }
+    var navs = document.querySelectorAll('.side-nav .nav-item');
+    for (var i = 0; i < navs.length; i++) {
+      var on = navs[i].getAttribute('data-view') === view;
+      navs[i].classList.toggle('active', on);
+      navs[i].classList.toggle('glassy', !on);
+    }
+    // 通知外部脚本切换完成，便于按页面刷新自己的数据（如总览重绘缓存的火花数）
+    document.dispatchEvent(new CustomEvent('view:change', { detail: { view: view } }));
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+  Array.prototype.forEach.call(document.querySelectorAll('.chipbar .chip'), function (ch) {
+    ch.addEventListener('click', function () { switchView(ch.getAttribute('data-view')); });
+  });
+  switchView('overview'); /* 初始视图（菜单默认选中总览） */
+  </script>
+
+  <!-- 液态胶囊菜单指示：一块共享胶量在菜单项间滑动、拉伸、回弹 -->
+  <script>
+  (function () {
+    function initNav(containerSel, itemSel, horizontal) {
+      var container = document.querySelector(containerSel);
+      if (!container) return;
+      var items = Array.prototype.slice.call(container.querySelectorAll(itemSel));
+      if (!items.length) return;
+
+      var blob = document.createElement('div');
+      blob.className = 'nav-blob';
+      container.appendChild(blob);
+
+      var current = items.filter(function (el) { return el.classList.contains('active'); })[0] || items[0];
+      var animation = null;
+
+      function geom(el) {
+        var c = container.getBoundingClientRect();
+        var r = el.getBoundingClientRect();
+        var x = r.left - c.left, y = r.top - c.top, w = r.width, h = r.height;
+        if (horizontal) { x -= 5; w += 10; } /* 移动端胶量横向略长，中心不变 */
+        return { x: x, y: y, w: w, h: h };
+      }
+      function trans(x, y, ax, cx) {
+        var a = horizontal ? 'scaleX' : 'scaleY';
+        var b = horizontal ? 'scaleY' : 'scaleX';
+        return 'translate(' + x + 'px,' + y + 'px) ' + a + '(' + ax + ') ' + b + '(' + cx + ')';
+      }
+      function place(el, animate) {
+        items.forEach(function (i) {
+          var on = (i === el);
+          i.classList.toggle('active', on);
+          i.classList.toggle('glassy', !on);
+        });
+        var g = geom(el);
+        blob.style.width = g.w + 'px';
+        blob.style.height = g.h + 'px';
+        var from = current || g;
+        current = g;
+        if (!animate) { blob.style.transform = trans(g.x, g.y, 1, 1); return; }
+        if (animation) animation.cancel();
+        var dx = g.x - from.x, dy = g.y - from.y;
+        var dist = horizontal ? Math.abs(dx) : Math.abs(dy);
+        var dir = ((horizontal ? dx : dy) >= 0) ? 1 : -1;
+        var stretch = Math.min(2.0, 1 + dist / 150);
+        var squash = 1 - (stretch - 1) * 0.42;
+        var overX = horizontal ? g.x + dir * 12 : g.x;
+        var overY = horizontal ? g.y : g.y + dir * 12;
+        var frames = [
+          { transform: trans(from.x, from.y, 1, 1), offset: 0 },
+          { transform: trans(from.x + dx * 0.55, from.y + dy * 0.55, stretch, squash), offset: 0.45 },
+          { transform: trans(overX, overY, 0.82, 1.08), offset: 0.8 },
+          { transform: trans(g.x, g.y, 1, 1), offset: 1 }
+        ];
+        animation = blob.animate(frames, { duration: 520, easing: 'cubic-bezier(.3,.85,.35,1)' });
+        animation.onfinish = function () {
+          blob.style.transform = trans(g.x, g.y, 1, 1);
+          animation.cancel();
+          animation = null;
+        };
+      }
+      items.forEach(function (el) {
+        el.addEventListener('click', function () {
+          place(el, true);
+          var view = el.getAttribute('data-view');
+          if (view) switchView(view);
+        });
+      });
+      place(current, false);
+      var t;
+      window.addEventListener('resize', function () {
+        clearTimeout(t);
+        t = setTimeout(function () {
+          var el = items.filter(function (i) { return i.classList.contains('active'); })[0] || items[0];
+          place(el, false);
+        }, 120);
+      });
+    }
+    initNav('.side-nav', '.nav-item', false);
+    initNav('.bottom-nav', '.tab', true);
+  })();
+  </script>
 </body>
 </html>
