@@ -1,6 +1,6 @@
 """状态存储：SQLite，带 generation CAS 与"当天只发一次"约束。
 
-设计要点（对齐上游）：
+设计要点：
 - 每个 (account_id, target_id, day) 只有一条记录，唯一索引保证幂等。
 - claim 用 generation 比较并交换（CAS），避免并发 worker 重复处理同一目标。
 - 不确定结果落 needs_verification，当天不再自动重发。

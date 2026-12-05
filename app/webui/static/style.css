@@ -392,7 +392,7 @@ input[type="checkbox"].notify-event{accent-color:var(--ice);cursor:pointer}
   background:rgba(246,211,164,.1);border-radius:999px;padding:2px 9px;letter-spacing:.3px;white-space:nowrap}
 .about-code{font-size:9.5px;letter-spacing:2.4px;color:var(--txt3);margin-top:2px}
 .about-tag{margin:7px 0 0;font-size:12.5px;color:var(--ice3)}
-.about-sum{margin:14px 0 0;font-size:12.5px;line-height:1.78;color:var(--txt2)}
+.about-sum{margin:14px 0 0;font-size:12.5px;line-height:1.78;color:var(--txt2);text-align:justify}
 .about-sec{margin-top:20px}
 .about-sec h3{margin:0 0 10px;font-size:12.5px;font-weight:650;color:#f2dcc0;
   display:flex;align-items:center;gap:6px;letter-spacing:.3px}
@@ -404,7 +404,7 @@ input[type="checkbox"].notify-event{accent-color:var(--ice);cursor:pointer}
   font-size:11px;font-weight:700;color:#3a2412;background:linear-gradient(140deg,#f7d3a0,#dca167)}
 .as-body{min-width:0}
 .as-t{font-size:12.5px;font-weight:650;color:#f7e9d6}
-.as-d{margin-top:2px;font-size:12px;line-height:1.66;color:var(--txt3)}
+.as-d{margin-top:2px;font-size:12px;line-height:1.66;color:var(--txt3);text-align:justify}
 .about-updates{display:grid;gap:2px}
 .au-row{display:flex;gap:11px;align-items:flex-start;padding:10px 2px;border-bottom:1px dashed rgba(255,255,255,.07)}
 .au-row:last-child{border-bottom:0}
@@ -413,7 +413,7 @@ input[type="checkbox"].notify-event{accent-color:var(--ice);cursor:pointer}
   padding:2px 7px;margin-top:1px;white-space:nowrap}
 .au-body{min-width:0}
 .au-t{font-size:12.5px;font-weight:600;color:#f6e7d3}
-.au-d{margin-top:1px;font-size:11.5px;line-height:1.6;color:var(--txt3)}
+.au-d{margin-top:1px;font-size:11.5px;line-height:1.6;color:var(--txt3);text-align:justify}
 /* 署名引句与赞赏同一排；破折号+作者名贴在引句右下角（随引句宽度右对齐，0.2.0-37） */
 .about-foot{margin-top:16px;padding-top:12px;border-top:1px solid rgba(246,211,164,.18);
   display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
@@ -434,7 +434,7 @@ input[type="checkbox"].notify-event{accent-color:var(--ice);cursor:pointer}
   font-style:italic}
 .sign-name::before{content:"—— "}
 .about-notice{margin:16px 0 0;padding-top:12px;border-top:1px dashed rgba(255,255,255,.07);
-  font-size:11px;line-height:1.7;color:var(--txt3);opacity:.85}
+  font-size:11px;line-height:1.7;color:var(--txt3);opacity:.85;text-align:justify}
 @media(max-width:520px){
   .about-card{padding:18px 16px}
   .about-head{gap:12px}

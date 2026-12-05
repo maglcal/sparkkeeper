@@ -1,10 +1,18 @@
 # 火花管家（sparkkeeper）
 
-面向飞牛（fnOS） NAS 的**抖音火花托管服务**。参考 `halfwaystudent/douyin-sparkflow` 的分层与代码组织方式独立重写：调度骨架与发送通道分离，`douyin` worker 用浏览器完成「每天给指定好友发一条消息」，另外保留 webhook / 脚本 / 空操作三种通用 worker。
+<div align="justify">
+
+
+面向飞牛（fnOS） NAS 的**抖音火花托管服务**。调度骨架与发送通道分离，`douyin` worker 用浏览器完成「每天给指定好友发一条消息」，另外保留 webhook / 脚本 / 空操作三种通用 worker。
 
 > 应用名：火花管家，安装标识 `sparkkeeper`。仓库目录沿用历史名 `sparkflow-nas`，仅影响开发路径，不影响运行。
 > 版本：**0.1.0（首个正式版）**。发布标签规范：`main-v0.1.0`。
 > 两种交付形态：① 飞牛（fnOS）**插件包 fpk**（`fpk/` 目录，适合应用中心一键安装）；② **纯 Docker compose**（任意有 Docker 的 NAS / 主机）。
+
+
+</div>
+
+<div align="justify">
 
 ## 先说清楚边界
 
@@ -16,6 +24,11 @@
 
 程序不做：验证码识别、设备指纹伪造、请求签名逆向、风控规避。这些既违反平台条款，也会让账号更容易被判异常。用浏览器自动化操作账号**存在限流或封号风险**，请自行评估。
 
+
+</div>
+
+<div align="justify">
+
 ## 能做什么
 
 - 按每日时间窗口轮询，在窗口内按配置分发任务（可配抖动、随机化、间隔）
@@ -25,6 +38,9 @@
 - 状态存 SQLite，带 generation CAS，防止并发/重复提交
 - FastAPI + 原生 JS 控制台：扫码、火花状态表、手动执行、历史记录
 - 通知支持 **Bark**（公共服务或自建服务端）与通用 Webhook，多通道并行、任一成功即算送达
+
+
+</div>
 
 ## 目录结构
 
@@ -78,7 +94,6 @@ sparkflow-nas/
 └── tests/
 ```
 
-分层对应关系：`core/`↔上游 `core/`，`webui/`↔上游 `webui/`，`utils/`↔上游 `utils/`，`scripts/`↔上游 `scripts/`。差异：砍掉登录态/浏览器自动化/多用户/加密存储，替换为 worker 抽象。
 
 ## 快速开始
 
@@ -229,9 +244,16 @@ docker compose run --rm task python main.py --patrol
 
 完整说明见 `docs/architecture.md` 与 `docs/compatibility.md`。
 
+<div align="justify">
+
 ## 许可与边界
 
-本仓库为独立重写，未复制上游代码；设计思路参考上游项目结构。上游采用 PolyForm Noncommercial 1.0.0，本骨架仅在其允许的思路参考范围内使用。本骨架不含任何针对特定平台的自动化、登录态维护或环境指纹处理逻辑，请勿用于违反目标服务条款的用途。
+本项目按 **PolyForm Noncommercial 1.0.0** 授权（见 [LICENSE](LICENSE)）：个人自用、学习、分享免费；**未经作者书面许可，不得将本项目或其衍生品用于任何商业目的**（含二次开发后商业分发、收费部署、商业服务集成）。
+
+程序不做：验证码识别、设备指纹伪造、请求签名逆向、风控规避。用浏览器自动化操作账号存在限流或封号风险，请自行评估；请勿用于违反目标服务条款的用途。
+
+
+</div>
 
 ## 最近更新
 

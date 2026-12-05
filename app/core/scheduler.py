@@ -1,6 +1,6 @@
 """调度编排：窗口判断 -> 巡查 -> 账号锁 -> 逐目标 claim -> worker 发送 -> CAS 落账。
 
-这是整个项目最核心的一层，对应上游 core/tasks.py 的组织方式，但不依赖任何具体平台。
+这是整个项目最核心的一层：调度编排，不依赖任何具体平台。
 """
 from __future__ import annotations
 

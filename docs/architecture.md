@@ -2,25 +2,25 @@
 
 ## 设计目标
 
-保留参考项目「调度编排与平台实现解耦、状态可核验、并发可控」的组织方式，但把平台相关的自动化实现整体抽离为可插拔 worker。骨架本身不感知任何具体平台。
+调度编排与平台实现解耦、状态可核验、并发可控；平台相关的自动化实现整体抽离为可插拔 worker，骨架本身不感知任何具体平台。
 
 ## 分层
 
-| 层 | 模块 | 职责 | 对应上游 |
-|---|---|---|---|
-| 入口 | `main.py` | CLI 开关，复用 `--doTask`/`--patrol`/`--web` 风格 | `main.py` |
-| 配置 | `core/config.py` | JSON 加载、结构校验、密钥只从 env 读 | `utils/config.py` |
-| 模型 | `core/models.py` | Account/Target/SendResult/PatrolReport | 散落各模块 |
-| 状态 | `core/state.py` | SQLite 幂等、generation CAS、证据与尝试次数 | `core/streak_state.py` |
-| 并发 | `core/locks.py` | 账号互斥 | `core/login_lock.py` 等 |
-| 判定 | `core/evidence.py` | 证据分级 → 状态判定 | `core/im_receipt.py` |
-| 调度 | `core/scheduler.py` | 窗口、抖动、claim→send→finish | `core/tasks.py` |
-| 巡查 | `core/patrol.py` | 只读预检 | `core/patrol.py` |
-| 通知 | `core/notifications.py` | Bark（V2 /push）+ 通用 webhook，多通道并行 | `core/notifications.py` / `utils/notify.py` |
-| worker | `core/workers/` | 发送端抽象与实现 | `core/protocol_sender.mjs` 等平台实现 |
-| 控制台 | `webui/` | FastAPI + 原生 JS | `webui/` |
-| 工具 | `utils/` | 日志、时区 | `utils/` |
-| 脚本 | `scripts/` | 定时与一次性入口 | `scripts/` |
+| 层 | 模块 | 职责 |
+| --- | --- | --- |
+| 入口 | `main.py` | CLI 开关，复用 `--doTask`/`--patrol`/`--web` 风格 |
+| 配置 | `core/config.py` | JSON 加载、结构校验、密钥只从 env 读 |
+| 模型 | `core/models.py` | Account/Target/SendResult/PatrolReport |
+| 状态 | `core/state.py` | SQLite 幂等、generation CAS、证据与尝试次数 |
+| 并发 | `core/locks.py` | 账号互斥 |
+| 判定 | `core/evidence.py` | 证据分级 → 状态判定 |
+| 调度 | `core/scheduler.py` | 窗口、抖动、claim→send→finish |
+| 巡查 | `core/patrol.py` | 只读预检 |
+| 通知 | `core/notifications.py` | Bark（V2 /push）+ 通用 webhook，多通道并行 |
+| worker | `core/workers/` | 发送端抽象与实现 |
+| 控制台 | `webui/` | FastAPI + 原生 JS |
+| 工具 | `utils/` | 日志、时区 |
+| 脚本 | `scripts/` | 定时与一次性入口 |
 
 ## 一次调度的数据流
 

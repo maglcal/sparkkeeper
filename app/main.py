@@ -1,4 +1,4 @@
-"""CLI 入口：与上游 main.py 保持相似的开关风格（--doTask / --patrol / --web）。"""
+"""CLI 入口：--doTask / --patrol / --web。"""
 from __future__ import annotations
 
 import argparse
