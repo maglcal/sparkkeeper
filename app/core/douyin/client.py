@@ -210,8 +210,10 @@ def open_im(page, *, wait_ms: int = OPEN_IM_WAIT_MS, block_images: bool | None =
     1. 首选 LOGIN_URL（user/self）——登录页实测的轻页面，图片请求 18 vs
        推荐首页的 72，慢机上渲染省一大截；登录态下它是个人主页，顶栏同样
        挂着私信入口 [data-e2e="im-entry"]。
-    2. 轻入口约 22 秒没渲染出私信入口 → 回退推荐首页 HOME_URL（旧行为
-       保底，最坏只比以前多一次轻页面导航，不会更差）。
+    2. 轻入口 40 秒（20 轮）没渲染出私信入口 → 回退推荐首页 HOME_URL
+       （旧行为保底，最坏只比以前多一次轻页面导航，不会更差）。
+       轮询预算与首页同档：2026-12-07 NAS 日志实锤 8 轮（16 秒）不够——
+       23:04:10 进 user/self、23:04:48 就判"没渲染"回退了。
     3. 首页仍 unknown → 重载首页再试一次（原自愈逻辑）。
 
     unknown（既没会话列表也没登录提示）多为抖音页面偶发没渲染出来；
@@ -255,7 +257,10 @@ def open_im(page, *, wait_ms: int = OPEN_IM_WAIT_MS, block_images: bool | None =
                 return state
             if state.state == "need_login":
                 return LoginState("need_login", state.detail)
-            return LoginState("unknown", f"私信入口 {entry_rounds * 2} 秒未渲染（{url}）")
+            # 报实际落地 URL（可能被重定向过），回退日志一眼分清
+            # "渲染慢"还是"user/self 根本没落到位"
+            landed = getattr(page, "url", None) or url
+            return LoginState("unknown", f"私信入口 {entry_rounds * 2} 秒未渲染（{landed}）")
         try:
             entry.click(timeout=8000)
         except Exception as exc:  # noqa: BLE001
@@ -280,11 +285,15 @@ def open_im(page, *, wait_ms: int = OPEN_IM_WAIT_MS, block_images: bool | None =
             state = detect_login(page)
         return state
 
-    # 轻入口给 8 轮（约 16 秒 + 6 秒首等）：登录态个人主页顶栏入口渲染
-    # 应该比推荐首页快；给少了慢机会误判回退，白加载最重的信息流。
-    state = _attempt(LOGIN_URL, entry_rounds=8)
+    # 轻入口给 20 轮（约 40 秒 + 6 秒首等），与首页同预算：登录态个人主页
+    # 顶栏入口渲染理论上比推荐首页快，但 2026-12-07 NAS 实测 8 轮（16 秒）
+    # 就被判死回退——慢机上轻页面也要 40 秒级。给少了每轮都白加载最重的
+    # 信息流，轻入口等于白引入。
+    state = _attempt(LOGIN_URL, entry_rounds=20)
     if state.state == "unknown":
-        log.info("轻入口 user/self 没渲染出私信入口，回退推荐首页 %s", HOME_URL)
+        # detail 带落地 URL：真回退时一眼分清"渲染慢"还是"重定向走了"
+        log.info("轻入口 user/self 没渲染出私信入口（%s），回退推荐首页 %s",
+                 state.detail, HOME_URL)
         state = _attempt(HOME_URL, entry_rounds=20)
     if state.state == "unknown":
         # 偶发：页面没渲染出来；重载再试一次

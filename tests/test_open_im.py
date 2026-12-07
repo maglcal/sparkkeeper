@@ -26,9 +26,12 @@ class _FakePage:
         self.gotos: list[str] = []
         self.has_entry = has_entry
         self.mouse = self
+        # 每次 goto 一段：该页上 im-entry 轮询了几轮（回归护栏用）
+        self.poll_rounds: list[int] = []
 
     def goto(self, url, **kw):
         self.gotos.append(url)
+        self.poll_rounds.append(0)
 
     def wait_for_timeout(self, ms):
         pass  # 假页面不真等
@@ -37,6 +40,8 @@ class _FakePage:
         pass
 
     def query_selector(self, sel):
+        if self.poll_rounds:
+            self.poll_rounds[-1] += 1
         return _FakeEntry() if self.has_entry else None
 
     def click(self, x, y):
@@ -72,6 +77,15 @@ class TestOpenImEntryChain(unittest.TestCase):
             st = C.open_im(page, block_images=True)
         self.assertEqual(st.state, "unknown")
         self.assertEqual(page.gotos, [C.LOGIN_URL, C.HOME_URL, C.HOME_URL])
+
+    def test_light_entry_polls_full_20_rounds_before_fallback(self):
+        # 回归护栏（2026-12-07 NAS 日志）：轻入口只给 8 轮（16 秒），慢机上
+        # 23:04:10 进 user/self、23:04:48 就被判"没渲染"回退——预算不足误判
+        # 和当年"2.5 秒判死弹层"是同一类错误。轻入口必须与首页同档 20 轮。
+        page = _FakePage(has_entry=False)
+        with patch.object(C, "detect_login", return_value=_state("unknown")):
+            C.open_im(page, block_images=True)
+        self.assertEqual(page.poll_rounds, [20, 20, 20])
 
     def test_need_login_never_falls_back(self):
         # 明确未登录：哪级命中都直接返回，不能再浪费一轮首页导航
