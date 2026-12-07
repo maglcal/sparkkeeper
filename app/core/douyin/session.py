@@ -12,7 +12,9 @@ cron 每次起进程都能直接复用，不需要重复登录。
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import signal
 import socket
 import subprocess
 import threading
@@ -368,6 +370,86 @@ def has_session_cookie_on_disk(account_id: str) -> bool | None:
     return bool(set(SESSION_COOKIE_NAMES) & names)
 
 
+# ---- 取消登录时直接结束浏览器（2026-12-07：点「重新开始」干等槽位的问题）----
+def _iter_cmdlines():
+    """产出 (pid, 命令行)。Linux 读 /proc；Windows 本机开发没有 /proc，产出空。"""
+    root = Path("/proc")
+    if not root.is_dir():
+        return
+    for entry in root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        yield int(entry.name), raw.replace(b"\0", b" ").decode("utf-8", "replace")
+
+
+def find_browser_pids(account_id: str) -> list[int]:
+    """命令行里带着该账号 profile 路径的进程。
+
+    Playwright 启动持久化 Chromium 时必带 --user-data-dir=<profile>。
+    用尾部边界（后面不能再跟路径名字符）而不是裸子串：账号 profile 目录名
+    可能互为前缀（acc 与 acc-2），裸子串会把别人的浏览器也杀了。
+    """
+    needle = str(profile_path(account_id))
+    me = os.getpid()
+    pat = re.compile(re.escape(needle) + r"(?![A-Za-z0-9_-])")
+    return [pid for pid, cmd in _iter_cmdlines() if pid != me and pat.search(cmd)]
+
+
+def kill_browser(account_id: str, *, term_wait: float = 1.2) -> int:
+    """直接结束该账号的浏览器进程，返回处理掉的进程数（没有则 0）。
+
+    为什么取消登录不能只立个标志等旧线程自己收尾：cancel 从 Web 请求
+    线程调用，Playwright sync 对象归旧浏览器线程所有，跨线程 close 是
+    违规的；而旧线程要等当前 goto / wait_for_timeout（goto 最长 45 秒）
+    返回才会走 finally 释放浏览器槽位——新会话就卡在"槽位被占用，等待
+    空闲（最多 600 秒）"上干等（2026-12-07 用户现场）。
+
+    杀掉浏览器进程后，旧线程挂着的 Playwright 调用立刻抛 TargetClosed，
+    沿 finally 释放账号锁与槽位，新会话秒级进入。先 SIGTERM 让 Chromium
+    优雅退出、把 profile 落盘，超时才 SIGKILL（sqlite 有日志回滚，不怕
+    硬杀弄坏 Cookie 库）。
+    """
+    pids = find_browser_pids(account_id)
+    if not pids:
+        log.info("账号 %s 当前没有在跑的浏览器进程（还没开或已收尾）", account_id)
+        return 0
+    log.info("结束账号 %s 的旧浏览器进程 %s", account_id, pids)
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError as exc:
+            log.debug("SIGTERM %d 失败：%s", pid, exc)
+    if os.name != "posix":
+        # Windows 的 os.kill(pid, 0) 也会真杀进程，做不了存活探测，发完即止
+        return len(pids)
+    end = time.monotonic() + term_wait
+    while time.monotonic() < end:
+        alive = []
+        for pid in pids:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                continue
+            alive.append(pid)
+        if not alive:
+            log.info("旧浏览器进程已退出 %s，槽位已释放", pids)
+            return len(pids)
+        time.sleep(0.1)
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    log.info("旧浏览器进程没理会 SIGTERM，已强制结束 %s", pids)
+    return len(pids)
+
+
 @contextmanager
 def open_browser(
     account_id: str,
@@ -407,11 +489,31 @@ def open_browser(
         if not _BROWSER_SLOTS.acquire(blocking=False):
             raise RuntimeError("浏览器并发已满，只读检查跳过（wait=0）")
     else:
-        if not _BROWSER_SLOTS.acquire(timeout=BROWSER_SLOT_WAIT_SECONDS):
-            raise RuntimeError(
-                f"等待浏览器空闲超过 {BROWSER_SLOT_WAIT_SECONDS:.0f} 秒"
-                f"（并发上限 {BROWSER_CONCURRENCY}）"
-            )
+        # 排队前先探一下：拿不到槽位时先打一行日志再等，否则最长 600 秒静默，
+        # 用户点「重新开始」看到的就是"日志不动"（2026-12-07 排障结论）。
+        if not _BROWSER_SLOTS.acquire(blocking=False):
+            log.info("浏览器槽位被占用，等待空闲（最多 %.0f 秒）…",
+                     BROWSER_SLOT_WAIT_SECONDS)
+            # 切片等待 + 每 15 秒报一次进度：取消登录后旧浏览器应该一两秒内
+            # 被杀掉释放槽位，真出现长等从日志一眼可见，不再是一段黑箱。
+            give_up_at = time.monotonic() + BROWSER_SLOT_WAIT_SECONDS
+            acquired = False
+            next_note = time.monotonic() + 15
+            while time.monotonic() < give_up_at:
+                if _BROWSER_SLOTS.acquire(timeout=1.0):
+                    acquired = True
+                    break
+                now = time.monotonic()
+                if now >= next_note:
+                    log.info("仍在等浏览器空闲（已等 %.0f 秒，上限 %.0f 秒）…",
+                             BROWSER_SLOT_WAIT_SECONDS - (give_up_at - now),
+                             BROWSER_SLOT_WAIT_SECONDS)
+                    next_note = now + 15
+            if not acquired:
+                raise RuntimeError(
+                    f"等待浏览器空闲超过 {BROWSER_SLOT_WAIT_SECONDS:.0f} 秒"
+                    f"（并发上限 {BROWSER_CONCURRENCY}）"
+                )
 
     try:
         with account_lock(account_id, wait=wait), sync_playwright() as p:

@@ -188,8 +188,8 @@ class _SpyStore:
         self.gaps.append(min_retry_seconds)
         return False  # 不真的发，只关心调度传进来的间隔
 
-    def get(self, *a, **kw):  # pragma: no cover - 不该被调用
-        return None
+    def get(self, *a, **kw):
+        return None  # claim 失败后调度器会读一次做原因细分；这里没有记录可分
 
 
 class _SpyLocks:
@@ -338,3 +338,63 @@ def test_run_tasks_forwards_should_cancel(monkeypatch):
     marker = lambda: True  # noqa: E731
     dp.run_tasks({}, force=True, should_cancel=marker)
     assert seen["cb"] is marker
+
+
+# ------------------------------------ 空轮次静默 + 跳过原因细分（2026-12-07）
+def _seed_final(store, day, tid, status, attempts):
+    """预置当天记录：前 attempts-1 次落 failed，最后一次落 status。"""
+    for i in range(attempts):
+        assert store.claim("acc", tid, day, 3)
+        gen = store.get("acc", tid, day)["generation"]
+        st = status if i == attempts - 1 else "failed"
+        assert store.finish("acc", tid, day, gen, st, "none", "x")
+
+
+def test_skip_reasons_are_classified(tmp_path):
+    """跳过要分清 已完成 / 失败冷却中 / 次数用尽——日志文案靠它说人话。"""
+    from core.scheduler import Scheduler
+    from utils.timeutil import day_key, get_tz, now_in
+
+    cfg = _sched_config()
+    cfg["accounts"][0]["targets"] = ["t1", "t2", "t3"]
+    cfg["targets"] = [{"id": t, "label": t, "enabled": True} for t in ("t1", "t2", "t3")]
+    day = day_key(now_in(get_tz(cfg["timezone"])))
+
+    store = StateStore(str(tmp_path / "state.db"))
+    _seed_final(store, day, "t1", "sent", 1)       # 已完成
+    _seed_final(store, day, "t2", "failed", 1)     # 失败 1 次，刚失败在冷却中
+    _seed_final(store, day, "t3", "failed", 3)     # 三次用尽
+
+    sched = Scheduler(cfg, store=store, locks=_SpyLocks())
+    sched.daily_time_reached = lambda: True
+    outcomes = sched.run(force=False)
+    o = outcomes[0]
+    assert o.skipped == 3
+    assert (o.skipped_done, o.skipped_cooling, o.skipped_exhausted) == (1, 1, 1)
+    assert o.sent == 0 and o.failed == 0, "三个目标都不该真的发出去"
+
+
+def test_quiet_round_is_silent_but_force_round_logs(caplog):
+    """到点后每分钟一轮：全跳过的空轮次不打「调度完成」，手动执行必须打。"""
+    import logging
+
+    from core.scheduler import Scheduler
+
+    cfg = _sched_config()
+
+    class _AllSkip(_SpyStore):
+        pass
+
+    sched = Scheduler(cfg, store=_AllSkip(), locks=_SpyLocks())
+    sched.daily_time_reached = lambda: True
+
+    with caplog.at_level(logging.INFO, logger="scheduler"):
+        sched.run(force=False)
+    assert not any(r.getMessage().startswith("调度完成") for r in caplog.records), \
+        "空轮次该静默，整天刷「调度完成」是噪音"
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="scheduler"):
+        sched.run(force=True)
+    assert any(r.getMessage().startswith("调度完成") for r in caplog.records), \
+        "手动「立即执行」哪怕全跳过也要给反馈"

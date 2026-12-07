@@ -25,6 +25,7 @@ from core.douyin import client, verify_probe
 from core.douyin.session import (
     has_session_cookie,
     has_session_cookie_on_disk,
+    kill_browser,
     open_browser,
     profile_dir,
 )
@@ -54,6 +55,15 @@ QR_DEAD_HINTS = ("二维码已失效", "二维码已过期", "二维码失效", 
 # 等手机确认"处理：绝不换码、绝不重载。
 SCAN_HINTS = ("已扫码", "扫码成功", "扫描成功", "已扫描", "请在手机上确认",
               "在手机上确认", "需在手机上进行确认", "手机上进行确认")
+
+# 登录弹层各级入口的最长轮询观察时间（秒）。弹层不是"点了立刻出"，必须轮询等：
+# 2026-12-07 有头实测 user/self 自动弹层 4.9~6.2s、旧 deep-link 重定向到
+# /jingxuan 后弹层 20s+、点右上角登录按钮后 3~5s；慢机（fnOS 容器）导航本身
+# 就要 15~22 秒。旧版每级固定等 2.5 秒查一次就判死、立刻换级，NAS 上三级
+# 全误判（日志 20:26:45~20:27:03 全是"没弹层"），码始终出不来。
+DIALOG_AUTO_WAIT_S = 20       # 首选 user/self，等自动弹层
+DIALOG_DEEPLINK_WAIT_S = 35   # 旧 deep-link（含重定向 + 弹层渲染）
+DIALOG_CLICK_WAIT_S = 12      # 点登录按钮后等弹层
 
 QR_SELECTORS = (
     'img[src^="data:image"]',
@@ -157,6 +167,9 @@ class LoginSession:
         # 首次探测到"已扫码"的时刻；一旦置上就不再换码
         self._scanned_at: float | None = None
         self._last_text_dump = 0.0
+        # 浏览器是否正被本会话持有（在 _run 里进入 open_browser 后置上，
+        # _finish 清掉）：cancel 据此决定要不要直接杀浏览器进程
+        self._browser_up = False
         # 双重验证选择页点「短信验证码」的次数（只点一次，防反复触发）
         self._sms_clicks = 0
         # 短信确认已发出的时刻：置上后 60 秒内不再点"获取验证码"，避免频控
@@ -231,6 +244,7 @@ class LoginSession:
         self.state = state
         self.detail = detail
         self.finished_at = time.time()
+        self._browser_up = False
         log.info("登录会话 %s 结束：%s %s", self.token, state, detail)
 
     def cancel(self) -> None:
@@ -238,11 +252,22 @@ class LoginSession:
 
         只把 deadline 提前不够：验证阶段每轮都会续期，会把取消顶回来，
         所以要单独的取消位。
+
+        浏览器也必须直接结束：cancel 从 Web 请求线程调用，Playwright
+        sync 对象归旧浏览器线程所有，跨线程 close 违规；旧线程要等当前
+        goto / wait_for_timeout（goto 最长 45 秒）返回才释放浏览器槽位，
+        新会话就卡在"槽位被占用"上干等（2026-12-07 用户现场）。杀掉
+        浏览器进程后旧线程立刻抛 TargetClosed、沿 finally 释放槽位。
         """
         self._cancelled = True
         self.deadline = time.time()
         self.detail = "已取消，准备重新发起"
-        log.info("会话 %s 被取消，等浏览器线程收尾", self.token)
+        log.info("会话 %s 被取消", self.token)
+        if self._browser_up:
+            n = kill_browser(self.account_id)
+            if n:
+                log.info("已直接结束 %d 个旧浏览器进程（账号 %s），槽位马上释放",
+                         n, self.account_id)
 
     # -- 内部 --
     def _extract_qr(self, page) -> bool:
@@ -307,34 +332,69 @@ class LoginSession:
         except Exception:  # noqa: BLE001
             return False
 
-    def _open_login_dialog(self, page) -> None:
-        """打开登录弹窗。
+    def _wait_dialog(self, page, seconds: int) -> bool:
+        """轮询等登录弹层出现，每秒查一次，出现即返回。
 
-        实测最稳的是直接带 modal 参数进登录页；点「消息」入口作为回退
-        （首页内容没加载完时点它经常不弹窗，这是最初二维码一直出不来的原因）。
+        不能"等固定 2.5 秒查一次"：弹层渲染 4.9~20 秒不等（见常量注释），
+        单次采样必然在慢机上误判成"没弹层"。
+        """
+        for _ in range(max(1, seconds)):
+            if self._cancelled:
+                return False
+            if self._login_dialog_open(page):
+                return True
+            page.wait_for_timeout(1000)
+        return self._login_dialog_open(page)
+
+    def _open_login_dialog(self, page) -> None:
+        """打开登录弹窗（每级入口轮询等够，见 _wait_dialog）。
+
+        首选 user/self（2026-12-07 实测最轻：未登录时自动弹层，6.2 秒）；
+        没弹再回退旧 deep-link `/?modal_id=login`；再不行点右上角登录按钮
+        （首页内容没加载完时点击经常不弹窗，这是最初二维码一直出不来的原因）。
         """
         if self._login_dialog_open(page):
             return
-        try:
-            page.goto(client.LOGIN_URL, wait_until="domcontentloaded", timeout=45000)
-            page.wait_for_timeout(2500)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("打开登录页失败：%s", exc)
-
-        if self._login_dialog_open(page):
+        # 已经在首选入口上就别重复 goto：调用方（_wait_qr/_refresh_qr）刚
+        # 导航过，再 goto 一次在慢机上白扔 15~22 秒，还会重置页面加载进度。
+        if "user/self" not in (page.url or ""):
+            log.info("登录弹层未开，首选入口 %s", client.LOGIN_URL)
+            try:
+                page.goto(client.LOGIN_URL, wait_until="domcontentloaded", timeout=45000)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("打开登录页失败：%s", exc)
+        if self._wait_dialog(page, DIALOG_AUTO_WAIT_S):
+            log.info("登录弹层已开（首选入口），当前 URL %s", page.url)
             return
 
+        # 兜底 1：旧 deep-link（带 modal 参数直接弹框）
+        log.info("首选入口 %d 秒没弹层（URL %s），回退旧 deep-link",
+                 DIALOG_AUTO_WAIT_S, page.url)
+        try:
+            page.goto(client.LOGIN_URL_FALLBACK, wait_until="domcontentloaded", timeout=45000)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("打开旧登录入口失败：%s", exc)
+        if self._wait_dialog(page, DIALOG_DEEPLINK_WAIT_S):
+            log.info("登录弹层已开（旧 deep-link 兜底），当前 URL %s", page.url)
+            return
+
+        # 兜底 2：点右上角「登录」按钮（user/self 上实测在 (1176, 9)）
+        log.info("旧 deep-link %d 秒也没弹层（URL %s），改点登录按钮",
+                 DIALOG_DEEPLINK_WAIT_S, page.url)
         for sel in ('[data-e2e="login-button"]', 'button:has-text("登录")', client.IM_ENTRY):
             try:
                 el = page.locator(sel).first
                 if el.count():
                     el.click(timeout=5000)
-                    page.wait_for_timeout(2500)
-                    log.info("已点击登录入口 %s", sel)
-                    if self._login_dialog_open(page):
+                    log.info("已点击登录入口 %s，轮询等弹层", sel)
+                    if self._wait_dialog(page, DIALOG_CLICK_WAIT_S):
+                        log.info("登录弹层已开（点按钮兜底），当前 URL %s", page.url)
                         return
             except Exception as exc:  # noqa: BLE001
                 log.info("点击 %s 失败：%s", sel, type(exc).__name__)
+            if self._cancelled:
+                return
+        log.warning("三级入口都没开出登录弹层（最终 URL %s）", page.url)
 
     def _dump_debug(self, page, tag: str) -> None:
         """失败时留一张现场截图。
@@ -1577,17 +1637,37 @@ class LoginSession:
         page.wait_for_timeout(1500)
 
     def _wait_qr(self, page, deadline: float) -> bool:
-        """在 deadline 前把二维码抓下来；一轮 25 秒，到点重载换入口重试。"""
-        while time.time() < deadline:
+        """在 deadline 前把二维码抓下来；一轮 25 秒，到点重载换入口重试。
+
+        必须检查 _cancelled：cancel() 只改 self.deadline，而这里的 deadline 是
+        调用方传死的（anchor+180）。不检查的话，用户点「重新开始」后旧会话
+        还要占着浏览器槽跑满 180 秒，新会话在外面排队静默，表现为"点了没反应"。
+        """
+        open_rounds = 0  # 连续"弹层开着但码未出"的轮数（防假阳性不刷新）
+        while time.time() < deadline and not self._cancelled:
             round_end = min(deadline, time.time() + QR_ROUND_SECONDS)
-            while time.time() < round_end:
+            while time.time() < round_end and not self._cancelled:
                 page.wait_for_timeout(1500)
                 if self._extract_qr(page):
                     return True
-            if time.time() >= deadline:
+            if self._cancelled or time.time() >= deadline:
                 break
             self.attempts += 1
-            log.info("第 %d 轮未取到二维码，重载重试", self.attempts)
+            # 弹层开着、只是码还没渲染出来：先别重载——重载会把渲染到一半的
+            # 码冲掉，慢机上表现就是"一轮轮重载、码永远差一步"。但最多等
+            # 3 轮（约 75 秒），防止弹层判定假阳性导致整个 180 秒都不刷新。
+            if self._login_dialog_open(page):
+                open_rounds += 1
+                if open_rounds < 3:
+                    log.info("第 %d 轮弹层已开但码未出（URL %s），继续等待不重载",
+                             self.attempts, page.url)
+                    continue
+                log.info("第 %d 轮弹层开着但 %d 轮都没出码，改为重载",
+                         self.attempts, open_rounds)
+            else:
+                log.info("第 %d 轮未取到二维码（URL %s），重载重试",
+                         self.attempts, page.url)
+            open_rounds = 0
             try:
                 page.goto(client.LOGIN_URL, wait_until="domcontentloaded", timeout=45000)
                 page.wait_for_timeout(2000)
@@ -1615,6 +1695,8 @@ class LoginSession:
         try:
             page.goto(client.LOGIN_URL, wait_until="domcontentloaded", timeout=45000)
         except Exception as exc:  # noqa: BLE001
+            if self._cancelled:
+                raise  # 浏览器被 cancel 杀了，交外层安静收尾
             log.warning("换码重载失败：%s", exc)
             return False
         page.wait_for_timeout(2000)
@@ -1629,22 +1711,39 @@ class LoginSession:
 
     def _run(self) -> None:
         try:
+            if self._cancelled:
+                # 排队时就被 force 重试顶掉了：浏览器都别开，直接让位
+                log.info("会话 %s 启动前已取消，跳过开浏览器", self.token)
+                self._finish("expired", "已取消，正在重新发起")
+                return
             # 登录页必须保留图片：二维码就是图片，拦了就扫不到码
             with open_browser(self.account_id, headless=False) as ctx:
+                self._browser_up = True
+                if self._cancelled:
+                    # 取消发生在"槽位到手、浏览器刚起"的窗口里：立刻关掉走人
+                    log.info("会话 %s 开浏览器后被取消，立即关闭", self.token)
+                    self._finish("expired", "已取消，正在重新发起")
+                    return
                 page = ctx.pages[0] if ctx.pages else ctx.new_page()
-                # 登录弹层背后也有自动播放的视频流，一并掐掉（不影响二维码图片）
+                # 登录页资源全掐：视频/音频/字体/图片（二维码是 data: 内嵌，
+                # 不走网络，实测全拦后照常出码可扫）——慢机上少扛 70 多张封面图
                 client.block_media(page)
 
                 if has_session_cookie(ctx):
                     self._finish("ok", f"已有登录态，无需扫码（{profile_dir(self.account_id)}）")
                     return
 
-                # 直接进登录页（带 modal 参数会弹登录框），不走"先开首页再点消息入口"：
-                # 首页内容未加载完时点击经常不弹窗，二维码就一直出不来。
+                # 直接进登录入口（user/self 未登录自动弹登录框），不走"先开首页
+                # 再点消息入口"：首页内容未加载完时点击经常不弹窗，二维码就一直
+                # 出不来；且首页是全站最重的页面，弹层压在它上面码被渲染拖死。
                 try:
                     page.goto(client.LOGIN_URL, wait_until="domcontentloaded", timeout=45000)
                     page.wait_for_timeout(2500)
                 except Exception as exc:  # noqa: BLE001
+                    if self._cancelled:
+                        # 浏览器被 cancel 直接结束，TargetClosed 是预期，
+                        # 别报"打开登录页失败"误导排查
+                        raise
                     log.warning("打开登录页失败：%s", exc)
 
                 self._open_login_dialog(page)
@@ -1659,6 +1758,12 @@ class LoginSession:
 
                 # 等码：给足时间，网络慢时靠重载兜底
                 if not self._wait_qr(page, anchor + QR_RENDER_SECONDS):
+                    if self._cancelled:
+                        # 用户点了「重新开始」：直接收尾释放浏览器槽，
+                        # 别再 dump 现场图、也别报"180 秒没拿到码"误导人
+                        log.info("会话 %s 等码阶段被取消，立即收尾", self.token)
+                        self._finish("expired", "已取消，正在重新发起")
+                        return
                     self._dump_debug(page, "noqr")
                     self._finish("failed", f"{QR_RENDER_SECONDS} 秒内没拿到二维码，请检查网络或稍后重试")
                     return
@@ -1812,8 +1917,15 @@ class LoginSession:
                 suffix = "；二次验证未完成" if self.state == "verify" else ""
                 self._finish("expired", f"扫码/验证超时，请重新发起登录{suffix}")
         except Exception as exc:  # noqa: BLE001
-            self._finish("failed", f"{type(exc).__name__}: {exc}")
-            log.exception("登录流程异常")
+            if self._cancelled:
+                # cancel 直接结束了浏览器，Playwright 抛 TargetClosed 属预期：
+                # 别刷异常栈，也别把旧会话标成 failed 让排查的人误会
+                log.info("会话 %s 已取消、浏览器已结束，安静收尾（%s: %s）",
+                         self.token, type(exc).__name__, exc)
+                self._finish("expired", "已取消，正在重新发起")
+            else:
+                self._finish("failed", f"{type(exc).__name__}: {exc}")
+                log.exception("登录流程异常")
 
 
 _SESSIONS: dict[str, LoginSession] = {}

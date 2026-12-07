@@ -285,6 +285,7 @@ td.empty,.empty{color:var(--txt3)}
 /* 昵称过长时截断：它是标识不是正文，撑开会把右侧输入框挤成一条缝 */
 .target-row .friend{flex:0 1 auto;max-width:38%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .target-row input[type="text"]{flex:1;min-width:100px}
+.target-row input[data-sticker]{flex:0.6;min-width:90px}
 .target-row .remove{background:transparent;color:var(--txt3);border:1px solid var(--stroke);
   box-shadow:none;padding:4px 9px;font-size:12px;border-radius:7px}
 .target-row .remove:hover{color:var(--danger);border-color:var(--danger)}

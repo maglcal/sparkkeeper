@@ -114,7 +114,8 @@ docker compose logs -f
 
 ```bash
 # 一键出包（本机跑，构建/签名在配置了 ssh 别名 docker-server 的构建机上完成）
-VERSION=0.2.0-36 DEV=54 ./scripts/release.sh
+# 版本号每包必递增（0.1.0-1 → -2 …），DEV 必须与版本后缀一致
+VERSION=0.1.0-1 DEV=1 ./scripts/release.sh
 
 # 升级依赖：改 requirements.in → 重新生成锁 → 同步改 requirements.txt 速查表
 sh scripts/lock-requirements.sh
@@ -164,13 +165,15 @@ HttpOnly cookie，之后正常访问，二维码图片也能显示）；脚本�
 
 抖音登录页有环境检测，无头模式下二维码根本不下发，页面只剩空框。所以容器里跑的是**有头** Chromium + Xvfb 虚拟屏。
 
-三个实测坑，排查时按顺序看：
+五个实测坑，排查时按顺序看：
 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
 | 日志报 `Missing X server or $DISPLAY` | 容器 restart 保留了可写层，上一轮 Xvfb 已被杀，但 `/tmp/.X11-unix/X99` 这个 socket 文件还在，按「文件存在」判断会误以为显示可用 | 已修：改成真连一次 socket 才算活，启动失败时清僵尸文件并重启 Xvfb；手工排查可用 `docker exec <容器> python -c "from core.douyin.display import display_status; print(display_status())"` |
-| 90 秒拿不到二维码 | 先开首页再点「消息」入口，首页没加载完时点击不弹登录框 | 已修：直接进 `?modal_id=login`，弹窗不开再回退点登录按钮 |
+| 90 秒拿不到二维码 | 先开首页再点「消息」入口，首页没加载完时点击不弹登录框；且 `?modal_id=login` 会重定向到 `/jingxuan`，弹层压在全站最重的信息流上，慢机渲染被抢；另外弹层本身 4.9~20 秒才出，固定等 2.5 秒查一次会把没弹层误判死 | 已修：进 `user/self`（未登录自动弹层，页面轻，实测码快 3 倍），每级入口**轮询等够**（20/35/12 秒）再判，弹窗不开回退 `?modal_id=login`，再回退点右上角登录按钮；登录页图片全拦（码是 data: 内嵌不走网络，实测照常出码可扫）；日志会打出命中哪级入口和当前 URL |
 | 二维码抓到一半失败 | 页面里 `data:` 图片不止一张（头像、小图标），只取第一张会挑错 | 已修：遍历候选按 naturalWidth>150 挑 |
+| 点「重新开始」后一直卡在"浏览器槽位被占用" | 旧会话取消时只立标志，要等它当前的 goto/wait（最长 45 秒）返回、浏览器关闭落盘才释放槽位，新会话只能排队干等 | 已修：取消时直接结束该账号的浏览器进程（按 profile 路径匹配，先 SIGTERM 后 SIGKILL），旧线程秒级释放槽位；等槽位超 15 秒会每 15 秒打一行进度日志 |
+| **装了新包，行为还是旧的** | fpk 升级不拉镜像（升级回调是空脚本），compose 默认 `pull_policy=missing`——镜像 tag 没变时本地已有旧镜像，直接拿旧的起容器；同 tag 反复出包必然踩（2026-12-07 实锤：登录换入口的包装了，跑的还是旧镜像） | 先确认：`docker exec <容器> grep -c "user/self" /app/core/douyin/client.py`，0 就是旧代码；应急 `docker pull <镜像>:<tag>` 后重启应用。根治已改 release.sh：正式版镜像 tag 带时间戳（`v0.1.0-bYYYYMMDDHHMMSS`），每次构建 tag 必变，升级必拉新 |
 
 容器自检（怀疑起不来时先跑它，退出码 0 通过 / 2 无二维码 / 3 Xvfb 失败 / 4 Chromium 失败）：
 

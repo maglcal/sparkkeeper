@@ -15,7 +15,7 @@ from core.config import load_config
 from core.dispatcher import run_tasks
 from core.scheduler_status import write_heartbeat
 from utils.logging import get_logger, setup_logging
-from utils.timeutil import get_tz, now_in
+from utils.timeutil import day_key, get_tz, now_in
 
 setup_logging()
 log = get_logger("cron")
@@ -33,6 +33,9 @@ def main() -> int:
     last_run_at: float | None = None
     last_outcomes: list[dict] = []
     last_error = ""
+    # 当天是否已打过"到点"日志：到点后每分钟一轮，逐轮打日志会刷一整天
+    # （2026-12-07 用户反馈），改成每天只报一次锚点，之后只报有实际动作的轮次。
+    announced_day = ""
 
     def heartbeat(*, reached: bool = False, running: bool = False) -> None:
         # 心跳写不出去绝不能把定时进程带死（尤其在异常分支里调用时）
@@ -94,7 +97,11 @@ def main() -> int:
             reached = Scheduler(config).daily_time_reached()
             heartbeat(reached=reached)
             if reached:
-                log.info("已到每天发送时间，开始一轮调度")
+                # 每天只报一次"到点"；空轮次的"调度完成"由 scheduler 自己静默
+                today = day_key(now_in(get_tz(config.get("timezone"))))
+                if today != announced_day:
+                    log.info("已到每天发送时间，开始一轮调度")
+                    announced_day = today
                 last_outcomes = run_tasks(config)
                 last_run_at = time.time()
                 last_error = ""

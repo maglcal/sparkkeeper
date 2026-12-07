@@ -1,7 +1,12 @@
 """抖音续火花 worker：网页版私信通道。
 
 每个 target 对应一个好友：payload.friend 是好友昵称（必须完全一致），
-payload.text 可选，不给就用 options.messages 里按 target 固定挑一句。
+payload.text 可选，不给就用 options.messages 里按 target 固定挑一条。
+
+消息有两种类型（2026-12-07 起支持原生表情）：
+  文字   {"type": "text", "text": "..."}（或直接给字符串）
+  表情   {"type": "sticker", "name": "比心"} —— 点抖音表情面板发送原生表情
+target 级 payload.sticker 优先于 payload.text；池子里 dict 条目按 type 分发。
 
 发送前后都会回读会话上的火花天数（DOM 里的 streak）：发完如果天数+1，
 说明对方今天已经发过、我方补上了这一半，当天真正续上；如果天数没动，
@@ -20,18 +25,39 @@ log = get_logger("worker.douyin")
 DEFAULT_MESSAGES = ("在", "1", "今日打卡")
 
 
+def _as_message(item) -> dict:
+    """把消息池条目归一成 {"type": "text", ...} 或 {"type": "sticker", ...}。"""
+    if isinstance(item, dict):
+        typ = str(item.get("type") or "").strip().lower()
+        name = str(item.get("name") or "").strip()
+        if typ == "sticker" or (name and not str(item.get("text") or "").strip()):
+            if name:
+                return {"type": "sticker", "name": name}
+        text = str(item.get("text") or "").strip()
+        if text:
+            return {"type": "text", "text": text}
+        return {"type": "text", "text": "在"}
+    text = str(item or "").strip()
+    return {"type": "text", "text": text or "在"}
+
+
 class DouyinWorker(Worker):
     name = "douyin"
 
-    def _text(self, target: Target) -> str:
-        text = (target.payload or {}).get("text")
-        if text:
-            return str(text)
+    def _pick_message(self, target: Target) -> dict:
+        """决定这个 target 发什么。优先级：payload.sticker > payload.text > 消息池。"""
+        payload = target.payload or {}
+        sticker = str(payload.get("sticker") or "").strip()
+        if sticker:
+            return {"type": "sticker", "name": sticker}
+        text = payload.get("text")
+        if text and str(text).strip():
+            return {"type": "text", "text": str(text)}
         pool = self.options.get("messages") or DEFAULT_MESSAGES
-        if isinstance(pool, list) and pool:
-            # 固定目标取同一句：同一天重发内容一致，页面回显才好比对
-            return str(pool[hash(target.id) % len(pool)])
-        return str(pool)
+        if not isinstance(pool, list) or not pool:
+            pool = list(DEFAULT_MESSAGES)
+        # 固定目标取同一条：同一天重发内容一致，页面回显才好比对
+        return _as_message(pool[hash(target.id) % len(pool)])
 
     def health_check(self) -> tuple[bool, str]:
         try:
@@ -48,7 +74,7 @@ class DouyinWorker(Worker):
         if not profile_ready(account.id):
             return SendResult(False, "none", "该账号还没有登录，请先在控制台扫码登录")
 
-        text = self._text(target)
+        msg = self._pick_message(target)
         before = None
         after = None
         try:
@@ -61,7 +87,11 @@ class DouyinWorker(Worker):
                     return SendResult(False, "none", f"登录态不可用：{state.detail}")
 
                 before = client.read_streak(page, friend)
-                ok, evidence, detail = client.send_message(page, friend, text)
+                if msg["type"] == "sticker":
+                    log.info("目标 %s 发送原生表情「%s」", friend, msg["name"])
+                    ok, evidence, detail = client.send_sticker(page, friend, msg["name"])
+                else:
+                    ok, evidence, detail = client.send_message(page, friend, msg["text"])
                 if not ok:
                     return SendResult(False, evidence, detail)
 

@@ -51,4 +51,10 @@ class DispatchOutcome:
     sent: int = 0
     failed: int = 0
     uncertain: int = 0
+    # 跳过原因细分（给日志文案用：已完成 / 失败冷却中 / 次数用尽）。
+    # skipped 仍是总数，三者之和 ≤ skipped，差值是"其他跳过"。
+    # 字段必须排在 uncertain 之后：日志 humanize 的正则按 dict 顺序抠数字。
+    skipped_done: int = 0
+    skipped_cooling: int = 0
+    skipped_exhausted: int = 0
     errors: list[str] = field(default_factory=list)

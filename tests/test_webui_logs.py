@@ -42,6 +42,27 @@ class TestHumanizeLog(unittest.TestCase):
         for name, raw in noise:
             self.assertIsNone(_humanize_log(name, raw), f"{name}: {raw}")
 
+    def test_new_skip_categories_are_spelled_out(self):
+        """新格式日志要把「已完成/失败待重试/用尽」分开说，不许混成「已处理过」。"""
+        raw = (
+            "调度完成：[{'account_id': 'acc', 'skipped': 6, 'sent': 0, 'failed': 0, 'uncertain': 0, "
+            "'skipped_done': 3, 'skipped_cooling': 2, 'skipped_exhausted': 1, 'errors': []}]"
+        )
+        out = _humanize_log("scheduler", raw)
+        self.assertIn("已完成 3 个", out)
+        self.assertIn("失败待重试 2 个", out)
+        self.assertIn("重试次数已用尽 1 个", out)
+        self.assertNotIn("今天已处理过", out)
+
+    def test_old_format_log_still_translates(self):
+        """历史日志行没有细分字段，仍按老文案翻译，不能变成 None。"""
+        raw = (
+            "调度完成：[{'account_id': 'acc', 'skipped': 1, 'sent': 0, 'failed': 0, "
+            "'uncertain': 0, 'errors': []}]"
+        )
+        out = _humanize_log("scheduler", raw)
+        self.assertIn("跳过 1 个（今天已处理过）", out)
+
 
 class TestLogsEndpoint(unittest.TestCase):
     def test_reads_tail_and_filters(self):

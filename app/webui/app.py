@@ -585,6 +585,7 @@ def _targets_of(config: dict, account_id: str) -> list[dict]:
                 "id": t["id"],
                 "friend": str(payload.get("friend") or t.get("label") or ""),
                 "text": str(payload.get("text") or ""),
+                "sticker": str(payload.get("sticker") or ""),
                 "enabled": bool(t.get("enabled", True)),
             }
         )
@@ -598,9 +599,15 @@ def get_settings(request: Request, account_id: str):
     config = load_config()
     acc = _account_or_404(config, account_id)
     msgs = (config.get("workers", {}).get("douyin", {}).get("messages")) or []
-    default_text = str(msgs[0]) if isinstance(msgs, (list, tuple)) and msgs else (
-        str(msgs) if msgs else "在"
-    )
+    # 池子里可能混有 {"type":"sticker",...} 字典条目，默认内容取第一个字符串条目
+    default_text = "在"
+    if isinstance(msgs, (list, tuple)):
+        for m in msgs:
+            if isinstance(m, str) and m.strip():
+                default_text = m
+                break
+    elif msgs:
+        default_text = str(msgs)
     from core.douyin.session import profile_ready
 
     logged_in = profile_ready(account_id)
@@ -678,11 +685,16 @@ async def save_settings(request: Request, account_id: str):
         seen.add(friend)
         tid = "dy-" + hashlib.md5(friend.encode("utf-8")).hexdigest()[:10]
         text = str(item.get("text") or "").strip()[:200]
+        sticker = str(item.get("sticker") or "").strip()[:60]
+        payload = {"friend": friend, "text": text}
+        if sticker:
+            # 填了表情名就按原生表情发（优先于文字），清空输入框即恢复发文字
+            payload["sticker"] = sticker
         merged[tid] = {
             "id": tid,
             "label": friend,
             "enabled": True,
-            "payload": {"friend": friend, "text": text},
+            "payload": payload,
         }
         new_ids.append(tid)
     config["targets"] = list(merged.values())
@@ -706,7 +718,11 @@ async def save_settings(request: Request, account_id: str):
 
     default_text = str(body.get("defaultText") or "").strip()[:200] or "在"
     dw = config.setdefault("workers", {}).setdefault("douyin", {})
-    dw["messages"] = [default_text]
+    # 默认文字放池首；手工往配置里加的字典条目（原生表情等）保留，别被界面保存冲掉
+    old_pool = dw.get("messages")
+    preserved = [m for m in (old_pool if isinstance(old_pool, list) else [])
+                 if isinstance(m, dict)]
+    dw["messages"] = [default_text] + preserved
 
     save_config(config)
     log.info("设置已保存 account=%s enabled=%s 目标=%d 每天发送时间=%s",
@@ -859,14 +875,17 @@ def _humanize_log(name: str, msg: str) -> str | None:
     if msg.startswith("已到每天发送时间"):
         return "⏰ 到点，检查今天要不要发"
     if msg.startswith("调度完成"):
-        # 把 [{...}] 里的关键数字抠出来，避免整坨 dict 糊到用户脸上
+        # 把 [{...}] 里的关键数字抠出来，避免整坨 dict 糊到用户脸上。
+        # skipped 后面的三个细分字段是新格式才有的（可选组）；旧日志行没有，
+        # 匹配不到就走老文案，历史日志照样能翻译。
         try:
             items = re.findall(
-                r"\{'account_id': '([^']*)'[^}]*?'skipped': (\d+), 'sent': (\d+), 'failed': (\d+), 'uncertain': (\d+)",
+                r"\{'account_id': '([^']*)'[^}]*?'skipped': (\d+), 'sent': (\d+), 'failed': (\d+), 'uncertain': (\d+)"
+                r"(?:, 'skipped_done': (\d+))?(?:, 'skipped_cooling': (\d+))?(?:, 'skipped_exhausted': (\d+))?",
                 msg,
             )
             parts = []
-            for acc, skipped, sent, failed, uncertain in items:
+            for acc, skipped, sent, failed, uncertain, s_done, s_cool, s_exh in items:
                 bits = []
                 if int(sent):
                     bits.append(f"发出 {sent} 条")
@@ -875,7 +894,23 @@ def _humanize_log(name: str, msg: str) -> str | None:
                 if int(uncertain):
                     bits.append(f"待确认 {uncertain} 条")
                 if int(skipped):
-                    bits.append(f"跳过 {skipped} 个（今天已处理过）")
+                    # 注意：findall 对未参与匹配的可选组返回 ''（不是 None），
+                    # 必须用真值判断，int('') 会抛异常被下面的兜底吞掉
+                    if s_done:
+                        # 新格式：按原因拆开说，别把"失败冷却中"说成"已处理过"
+                        seg = []
+                        if int(s_done):
+                            seg.append(f"已完成 {s_done} 个")
+                        if int(s_cool or 0):
+                            seg.append(f"失败待重试 {s_cool} 个")
+                        if int(s_exh or 0):
+                            seg.append(f"重试次数已用尽 {s_exh} 个")
+                        other = int(skipped) - int(s_done) - int(s_cool or 0) - int(s_exh or 0)
+                        if other > 0:
+                            seg.append(f"跳过 {other} 个")
+                        bits.append("、".join(seg) if seg else f"跳过 {skipped} 个")
+                    else:
+                        bits.append(f"跳过 {skipped} 个（今天已处理过）")
                 parts.append(f"{acc}：" + ("、".join(bits) if bits else "无事可做"))
             if parts:
                 return "✅ " + "；".join(parts)
@@ -1252,7 +1287,10 @@ async def douyin_send(request: Request):
         body = {}
     account_id = str(body.get("accountId") or "").strip()
     friend = str(body.get("friend") or "").strip()
-    text = str(body.get("text") or "").strip() or "1"
+    text = str(body.get("text") or "").strip()
+    sticker = str(body.get("sticker") or "").strip()
+    if not text and not sticker:
+        text = "1"
     if not account_id or not friend:
         raise HTTPException(status_code=400, detail="需要 accountId 与 friend")
 
@@ -1264,10 +1302,13 @@ async def douyin_send(request: Request):
         from core.models import Account, Target
         from core.workers.douyin_worker import DouyinWorker
 
+        payload = {"friend": friend, "text": text}
+        if sticker:
+            payload["sticker"] = sticker
         worker = DouyinWorker(options={})
         result = worker.send(
             Account(id=account_id, label=account_id, worker="douyin"),
-            Target(id="manual", label=friend, payload={"friend": friend, "text": text}),
+            Target(id="manual", label=friend, payload=payload),
         )
         return {"ok": result.ok, "evidence": result.evidence, "detail": result.detail}
 

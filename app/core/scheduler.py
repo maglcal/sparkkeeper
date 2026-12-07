@@ -126,6 +126,24 @@ class Scheduler:
                         continue
                     if not claimed:
                         outcome.skipped += 1
+                        # 细分跳过原因：日志必须分清"已完成"、"失败在冷却中
+                        #稍后还会试"、"次数用尽"——混成一句"今天已处理过"会
+                        # 让用户以为失败就不管了（2026-12-07 现场反馈）。
+                        try:
+                            row = self.store.get(acc.id, tid, day)
+                        except Exception:  # noqa: BLE001
+                            row = None
+                        if row:
+                            st = row.get("status")
+                            if st in ("sent", "needs_verification"):
+                                outcome.skipped_done += 1
+                            elif st == "failed":
+                                if int(row.get("attempts") or 0) >= max_attempts:
+                                    outcome.skipped_exhausted += 1
+                                else:
+                                    # claim 只在冷却期挡住失败目标，能走到这
+                                    # 且没被占位的 failed 必然在冷却中
+                                    outcome.skipped_cooling += 1
                         continue
 
                     try:
@@ -185,5 +203,9 @@ class Scheduler:
                 "task.completed",
                 f"本轮发送完成：成功 {sent}，失败 {failed}，待核验 {uncertain}",
             )
-        log.info("调度完成：%s", [o.__dict__ for o in outcomes])
+        # 空轮次静默：到点后定时器每分钟跑一轮，全部处理完后整天刷"调度完成"
+        # 是纯噪音（2026-12-07 用户反馈）。本轮没有任何发送/失败/待核验就不打。
+        # 手动 force 例外：用户点了「立即执行」，哪怕全是跳过也要给反馈。
+        if force or sent or failed or uncertain:
+            log.info("调度完成：%s", [o.__dict__ for o in outcomes])
         return outcomes

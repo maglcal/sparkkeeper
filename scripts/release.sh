@@ -43,16 +43,20 @@ esac
 
 MANIFEST="$ROOT/fpk/manifest"
 COMPOSE="$ROOT/fpk/app/docker/docker-compose.yaml"
-IMG_PREFIX="$(grep -E '^[[:space:]]*image:' "$COMPOSE" | head -1 \
-  | sed -E 's/.*image:[[:space:]]*//' | sed -E 's/:[^:]*$//')"
-[ -n "$IMG_PREFIX" ] || fail "无法从 compose 解析镜像仓库前缀"
-# 镜像 tag：分支测试版（X.Y.Z-NN 数字后缀）沿用 v0.2.0-devNN；正式版
-# （纯三段 X.Y.Z）直接用 v<VERSION>，随包 compose 也指向正式 tag。
-# fnpack 只收 x.y.z[-r]，四段版本会在打包步被拒，正式版一律用三段。
-if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$ ]]; then
-  TAG="${IMG_PREFIX}:v0.2.0-dev${DEV}"
+# 镜像 tag：分支测试版（X.Y.Z-N 数字后缀）→ vX.Y.Z-devN——主段取自 VERSION，
+# DEV 与版本后缀同步递增（打包标准 2026-12-07 定：0.1.0-1 配 dev1，一一对应好对账）；
+# 正式版（纯三段 X.Y.Z）加时间戳后缀 v0.1.1-bYYYYMMDDHHMMSS。
+# 为什么必须唯一：compose 默认 pull_policy=missing，本地已有该 tag 就不拉——
+# 2026-12-07 实锤事故：同 tag 反复出包，NAS 升级后一直跑旧镜像，
+# "登录换入口"等修复全没生效。tag 变了，升级时 compose 才会拉新镜像。
+# fnpack 只收 x.y.z[-r]（manifest version），镜像 tag 不受此限制。
+if [[ "$VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+)$ ]]; then
+  # 打包标准（2026-12-07）：DEV 与版本后缀同步递增，传错直接拦下，
+  # 免得出现 0.1.0-12 配 dev7 这种对不上账的包
+  [ "$DEV" = "${BASH_REMATCH[2]}" ] || fail "打包标准：DEV 必须与版本后缀一致（VERSION=$VERSION → DEV=${BASH_REMATCH[2]}）"
+  NEW_TAG="v${BASH_REMATCH[1]}-dev${DEV}"
 else
-  TAG="${IMG_PREFIX}:v${VERSION}"
+  NEW_TAG="v${VERSION}-b$(date +%Y%m%d%H%M%S)"
 fi
 
 # 远程短连接（构建机会 reset，命令要幂等、输出要短）
@@ -101,25 +105,33 @@ remote_bg() {
 }
 
 # ---------------------------------------------------------------- 1. 版本与检查
-info "目标版本 $VERSION / 镜像 $TAG"
 if [ "$FROM" -le 1 ]; then
-  python - "$VERSION" "$DEV" "$ROOT" <<'PY'
-import pathlib, re, sys
-version, dev, root = sys.argv[1], sys.argv[2], pathlib.Path(sys.argv[3])
+  python - "$VERSION" "$DEV" "$ROOT" "$NEW_TAG" <<'PY'
+import os, pathlib, re, sys
+version, dev, root, tag = sys.argv[1], sys.argv[2], pathlib.Path(sys.argv[3]), sys.argv[4]
 (pathlib.Path(root) / "app/VERSION").write_bytes((version + "\n").encode())
 m = pathlib.Path(root) / "fpk/manifest"
 s = m.read_text(encoding="utf-8")
 m.write_text(re.sub(r"^version\s*=.*$", f"version               = {version}", s, count=1, flags=re.M), encoding="utf-8", newline="\n")
+# 打包标准：每包同步 manifest changelog 为本次更新的单条摘要（打包标准 2026-12-07）
+cl = os.environ.get("CHANGELOG_TEXT", "").strip()
+if cl:
+    cl = " ".join(cl.split())  # manifest changelog 是单行，压掉换行
+    s = m.read_text(encoding="utf-8")
+    m.write_text(re.sub(r"^changelog\s*=.*$", f"changelog             = {cl}", s, count=1, flags=re.M), encoding="utf-8", newline="\n")
 c = pathlib.Path(root) / "fpk/app/docker/docker-compose.yaml"
 t = c.read_text(encoding="utf-8")
-if re.fullmatch(r"\d+\.\d+\.\d+-\d+", version):
-    t = re.sub(r"(image:\s*[^\s:]+:)v0\.2\.0-dev\d+", rf"\g<1>v0.2.0-dev{dev}", t)
-else:
-    t = re.sub(r"(image:\s*[^\s:]+:)\S+", rf"\g<1>v{version}", t)
+t = re.sub(r"(image:\s*[^\s:]+:)\S+", rf"\g<1>{tag}", t)
 c.write_text(t, encoding="utf-8", newline="\n")
-print("version/manifest/compose 已更新")
+print(f"version/manifest/compose 已更新（镜像 tag {tag}，changelog {'已同步' if cl else '未传 CHANGELOG_TEXT 保持原样'}）")
 PY
 fi
+
+# TAG 以 compose 为准：step 1 写进去的是本次构建的 tag；续跑（FROM>1）时
+# 沿用上次写入的 tag，保证 build/push/pack 三步永远指向同一个镜像。
+TAG="$(grep -E '^[[:space:]]*image:' "$COMPOSE" | head -1 | sed -E 's/.*image:[[:space:]]*//')"
+[ -n "$TAG" ] || fail "无法从 compose 解析镜像 tag"
+info "目标版本 $VERSION / 镜像 $TAG"
 
 if [ "$SKIP_TESTS" != "1" ] && [ "$FROM" -le 1 ]; then
   info "本地全量测试"

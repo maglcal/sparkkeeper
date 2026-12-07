@@ -411,7 +411,9 @@ function renderSettings(s) {
   $('#defaultText').value = s.defaultText || '';
   $('#saveNote').textContent = '';
 
-  state.targetRows = (s.targets || []).map((t) => ({ friend: t.friend, text: t.text || '' }));
+  state.targetRows = (s.targets || []).map((t) => ({
+    friend: t.friend, text: t.text || '', sticker: t.sticker || '',
+  }));
   renderTargetEditor();
 }
 
@@ -425,11 +427,17 @@ function renderTargetEditor() {
     <div class="target-row" data-i="${i}">
       <span class="friend">${escapeHtml(t.friend)}</span>
       <input type="text" value="${escapeHtml(t.text)}" maxlength="60" placeholder="内容（留空用默认）" data-text="${i}" />
+      <input type="text" value="${escapeHtml(t.sticker || '')}" maxlength="30" placeholder="表情名（可选，如 比心）" data-sticker="${i}" />
       <button class="remove" data-remove="${i}">移除</button>
     </div>`).join('');
   box.querySelectorAll('[data-text]').forEach((el) => {
     el.addEventListener('input', (e) => {
       state.targetRows[Number(e.target.dataset.text)].text = e.target.value;
+    });
+  });
+  box.querySelectorAll('[data-sticker]').forEach((el) => {
+    el.addEventListener('input', (e) => {
+      state.targetRows[Number(e.target.dataset.sticker)].sticker = e.target.value;
     });
   });
   box.querySelectorAll('[data-remove]').forEach((el) => {
@@ -446,7 +454,11 @@ function collectSettingsPayload() {
     dailyTime: $('#dailyTime').value || '09:00',
     defaultText: $('#defaultText').value,
     targets: state.targetRows
-      .map((t) => ({ friend: t.friend.trim(), text: (t.text || '').trim() }))
+      .map((t) => ({
+        friend: t.friend.trim(),
+        text: (t.text || '').trim(),
+        sticker: (t.sticker || '').trim(),
+      }))
       .filter((t) => t.friend),
   };
 }
@@ -488,7 +500,7 @@ $('#addTarget').addEventListener('click', () => {
     $('#saveNote').textContent = `「${friend}」已在列表中`;
     return;
   }
-  state.targetRows.push({ friend, text: '' });
+  state.targetRows.push({ friend, text: '', sticker: '' });
   renderTargetEditor();
   $('#saveNote').textContent = '已添加，记得点「保存全部设置」';
 });
@@ -773,7 +785,7 @@ $('#addChecked').addEventListener('click', () => {
     const r = state.streakRows[Number(box.dataset.i)];
     if (!r) return;
     if (!state.targetRows.some((t) => t.friend === r.name)) {
-      state.targetRows.push({ friend: r.name, text: '' });
+      state.targetRows.push({ friend: r.name, text: '', sticker: '' });
       added++;
     }
   });

@@ -84,6 +84,53 @@ def test_repeated_save_does_not_grow_targets(web):
     assert len(cfg["targets"]) == 2
 
 
+def test_settings_roundtrip_keeps_sticker(web):
+    """目标行填了表情名：保存→落盘 payload.sticker→读回原样带回。"""
+    c, H = web["client"], web["headers"]
+    aid = c.post("/api/accounts", headers=H, json={"label": "A"}).json()["id"]
+    body = {"enabled": True, "dailyTime": "09:00", "defaultText": "在",
+            "targets": [{"friend": "小明", "text": "", "sticker": "比心"}]}
+    assert c.post(f"/api/settings/{aid}", headers=H, json=body).status_code == 200
+
+    cfg = json.loads(web["config"].read_text(encoding="utf-8"))
+    payload = cfg["targets"][0]["payload"]
+    assert payload["sticker"] == "比心"
+    assert payload["text"] == ""
+
+    got = c.get(f"/api/settings/{aid}", headers=H).json()
+    assert got["targets"][0]["sticker"] == "比心"
+    assert got["defaultText"] == "在"
+
+    # 清空表情名恢复发文字
+    body["targets"][0]["sticker"] = ""
+    assert c.post(f"/api/settings/{aid}", headers=H, json=body).status_code == 200
+    cfg = json.loads(web["config"].read_text(encoding="utf-8"))
+    assert "sticker" not in cfg["targets"][0]["payload"]
+
+
+def test_settings_save_preserves_manual_sticker_pool(web):
+    """手工往 messages 池里加的字典条目（原生表情）不被界面保存冲掉。"""
+    c, H = web["client"], web["headers"]
+    aid = c.post("/api/accounts", headers=H, json={"label": "A"}).json()["id"]
+
+    cfg = json.loads(web["config"].read_text(encoding="utf-8"))
+    cfg["workers"]["douyin"]["messages"] = ["在", {"type": "sticker", "name": "比心"}]
+    web["config"].write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+
+    body = {"enabled": True, "dailyTime": "09:00", "defaultText": "打卡",
+            "targets": [{"friend": "小明", "text": ""}]}
+    assert c.post(f"/api/settings/{aid}", headers=H, json=body).status_code == 200
+
+    cfg = json.loads(web["config"].read_text(encoding="utf-8"))
+    msgs = cfg["workers"]["douyin"]["messages"]
+    assert msgs[0] == "打卡"
+    assert {"type": "sticker", "name": "比心"} in msgs
+
+    # 默认内容读回时要跳过字典条目，不能把 str(dict) 当默认文字
+    got = c.get(f"/api/settings/{aid}", headers=H).json()
+    assert got["defaultText"] == "打卡"
+
+
 def test_validate_rejects_duplicate_target_id():
     cfg = _cfg()
     t = {"id": "dy-x", "label": "x", "enabled": True, "payload": {"friend": "x"}}

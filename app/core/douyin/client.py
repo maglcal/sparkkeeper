@@ -1,4 +1,4 @@
-"""抖音网页版私信操作：登录判定、会话定位、火花状态读取、发消息。
+"""抖音网页版私信操作：登录判定、会话定位、火花状态读取、发消息与原生表情。
 
 页面是 www.douyin.com 首页里的私信浮层（[data-e2e="im-dialog"]），
 不是 creator.douyin.com 的创作者私信后台——后者是创作者与粉丝的消息管理，
@@ -27,9 +27,14 @@ from utils.logging import get_logger
 log = get_logger("douyin.client")
 
 HOME_URL = "https://www.douyin.com/jingxuan"
-# 带 modal 参数进来会直接弹登录框；/message 路由已废弃（404「页面不见啦」），
-# 私信是首页上的浮层，不是独立页面。
-LOGIN_URL = "https://www.douyin.com/?modal_id=login"
+# 登录入口用 user/self：未登录时它是登录墙——页面几乎不渲染内容，登录弹层
+# 自动弹出，比首页轻得多。实测（2026-12-07 有头探测）：图片请求 18 vs 72、
+# 弹层出现 6.2s vs 20.6s、二维码就绪 7.7s vs 22.7s。
+# 旧入口 /?modal_id=login 会重定向到 /jingxuan——弹层压在全站最重的信息流上，
+# 慢机上渲染被抢，码迟迟出不来（2026-12-07 新装飞牛 180 秒取不到码的嫌疑之一）。
+LOGIN_URL = "https://www.douyin.com/user/self?from_tab_name=main&showTab=recommend"
+# 旧 deep-link 保留兜底：user/self 弹层没开时再试它（它自己也会点右上角登录按钮）
+LOGIN_URL_FALLBACK = "https://www.douyin.com/?modal_id=login"
 
 IM_ENTRY = '[data-e2e="im-entry"]'
 IM_DIALOG = '[data-e2e="im-dialog"]'
@@ -133,7 +138,8 @@ def block_resources(page, *, images: bool = False, third_party_docs: bool = Fals
     images=True 用于抓取/发送场景：抖音首页封面图请求量极大，拦掉能明显
     降低渲染内存。只 abort 网络请求，`img.src` 属性仍然可读，所以火花图标
     （靠 src 里是否含 gray 判断熄灭）的识别不受影响。
-    登录页必须传 False —— 二维码就是图片。
+    登录页也传 True（2026-12-07 起）：二维码是 data: URL 内嵌，不走网络，
+    实测全拦后码照常出现可扫；旧注释"登录页必须拦图片会拦掉二维码"是错的。
 
     third_party_docs=True 会拦掉非抖音域的 iframe 文档：实测首页会挂一个
     第三方渲染进程（约 160MB），抓取私信完全用不到它。登录页不要开，
@@ -183,8 +189,14 @@ def _is_douyin_host(url: str) -> bool:
 
 
 def block_media(page) -> None:
-    """只拦视频/音频（登录页用）。"""
-    block_resources(page, images=False)
+    """登录页专用：拦视频/音频/字体/**图片**。
+
+    2026-12-07 实测（scripts/probe_qr_entry2.py 有头对照）：二维码是
+    data: URL（base64 内嵌），不走网络图片请求——图片全拦后码照常出现、
+    512x512 完整可扫。而登录弹层背后的首页信息流一张码用不上的封面图
+    都要加载（实测 72 张），慢机上纯拖渲染。所以登录页图片一律拦。
+    """
+    block_resources(page, images=True)
 
 
 # 旧名保留：open_im 等处仍按私有名调用
@@ -192,10 +204,18 @@ _block_heavy_media = block_media
 
 
 def open_im(page, *, wait_ms: int = OPEN_IM_WAIT_MS, block_images: bool | None = None) -> LoginState:
-    """打开首页并点开私信浮层。返回登录状态。
+    """打开轻入口并点开私信浮层。返回登录状态。
 
-    unknown（既没会话列表也没登录提示）多为抖音页面偶发没渲染出来，
-    重载首页再试一次即可自愈；need_login 是明确的未登录，不重试。
+    入口链（2026-12-07 起，与登录同一套思路）：
+    1. 首选 LOGIN_URL（user/self）——登录页实测的轻页面，图片请求 18 vs
+       推荐首页的 72，慢机上渲染省一大截；登录态下它是个人主页，顶栏同样
+       挂着私信入口 [data-e2e="im-entry"]。
+    2. 轻入口约 22 秒没渲染出私信入口 → 回退推荐首页 HOME_URL（旧行为
+       保底，最坏只比以前多一次轻页面导航，不会更差）。
+    3. 首页仍 unknown → 重载首页再试一次（原自愈逻辑）。
+
+    unknown（既没会话列表也没登录提示）多为抖音页面偶发没渲染出来；
+    need_login 是明确的未登录，任何一级命中都直接返回，不浪费时间回退。
 
     block_images 默认跟随 SPARKFLOW_BLOCK_IMAGES（默认开）：抓会话/读火花
     只需要文字，封面图不加载能省一大截内存。登录页不走这里。
@@ -204,18 +224,20 @@ def open_im(page, *, wait_ms: int = OPEN_IM_WAIT_MS, block_images: bool | None =
         block_images = os.getenv("SPARKFLOW_BLOCK_IMAGES", "1").strip().lower() \
             not in ("0", "false", "no", "off")
 
-    def _attempt() -> LoginState:
-        log.info("打开抖音首页 %s", HOME_URL)
+    def _attempt(url: str, entry_rounds: int) -> LoginState:
+        log.info("打开抖音页面 %s", url)
         block_resources(page, images=block_images, third_party_docs=True)
-        page.goto(HOME_URL, wait_until="domcontentloaded", timeout=45000)
+        page.goto(url, wait_until="domcontentloaded", timeout=45000)
         page.wait_for_timeout(6000)
 
         if detect_login(page).state == "logged_in":
-            return LoginState("logged_in", "首页已直接显示会话列表")
+            return LoginState("logged_in", "已直接显示会话列表")
 
-        # 入口渲染要 8 秒以上（实测 6 秒时还没有，8 秒时在），轮询等它出现
+        # 入口渲染要 8 秒以上（实测 6 秒时还没有，8 秒时在），轮询等它出现。
+        # 慢机（2026-12-07 实测另一台飞牛：首点 60+ 秒）20 秒经常出不来，
+        # 首页轮询放宽到 40 秒；仍等不到也不能判"未登录"，见下方兜底。
         entry = None
-        for _ in range(10):
+        for _ in range(entry_rounds):
             try:
                 entry = page.query_selector(IM_ENTRY)
             except Exception:  # noqa: BLE001
@@ -224,7 +246,16 @@ def open_im(page, *, wait_ms: int = OPEN_IM_WAIT_MS, block_images: bool | None =
                 break
             page.wait_for_timeout(2000)
         if entry is None:
-            return LoginState("need_login", "页面上找不到私信入口，可能未登录")
+            # 找不到私信入口 ≠ 未登录：慢机上渲染超时很常见，直接报 need_login
+            # 会让上层放弃本轮（不重试），用户看到的就是"时好时坏"。
+            # 回到 detect_login 用页面文案定性：真未登录会命中 LOGIN_TEXTS；
+            # 什么都没看到就报 unknown，让外层回退下一个入口/重载自愈。
+            state = detect_login(page)
+            if state.state == "logged_in":
+                return state
+            if state.state == "need_login":
+                return LoginState("need_login", state.detail)
+            return LoginState("unknown", f"私信入口 {entry_rounds * 2} 秒未渲染（{url}）")
         try:
             entry.click(timeout=8000)
         except Exception as exc:  # noqa: BLE001
@@ -249,11 +280,16 @@ def open_im(page, *, wait_ms: int = OPEN_IM_WAIT_MS, block_images: bool | None =
             state = detect_login(page)
         return state
 
-    state = _attempt()
+    # 轻入口给 8 轮（约 16 秒 + 6 秒首等）：登录态个人主页顶栏入口渲染
+    # 应该比推荐首页快；给少了慢机会误判回退，白加载最重的信息流。
+    state = _attempt(LOGIN_URL, entry_rounds=8)
+    if state.state == "unknown":
+        log.info("轻入口 user/self 没渲染出私信入口，回退推荐首页 %s", HOME_URL)
+        state = _attempt(HOME_URL, entry_rounds=20)
     if state.state == "unknown":
         # 偶发：页面没渲染出来；重载再试一次
         log.warning("私信浮层识别为 unknown，重载首页重试一次")
-        state = _attempt()
+        state = _attempt(HOME_URL, entry_rounds=20)
     log.info("私信浮层状态：%s %s", state.state, state.detail)
     return state
 
@@ -513,20 +549,32 @@ def _bubbles(page, *, limit: int = 12) -> list[dict]:
     回读会永远看不到刚发出去的那条。
     归属判定用类名里是否包含 isFromMe——它前面接的是 MessageBoxContent，
     不是词边界，用正则 (^|\\s)isFromMe 匹配不到。
+
+    返回字段：text/fromMe/failed 之外还有——
+      pending：祖先类名带 spinner/isSending（发送中，不能当成功）
+      imgs：气泡内 img 元素个数（原生表情气泡没有文字，只能按图识别）
+      src：气泡里第一张图的 src 属性（资源拦截只掐网络，属性仍可读）
     """
     try:
         return page.evaluate(
             """(limit) => {
             const items = [...document.querySelectorAll('[data-e2e="msg-item-content"]')];
             return items.slice(0, limit).map(el => {
-                let a = el, fromMe = false, failed = false;
+                let a = el, fromMe = false, failed = false, pending = false;
                 for (let k = 0; k < 7 && a; k++) {
                     const c = (a.className || '').toString();
                     if (c.includes('isFromMe')) fromMe = true;
                     if (/fail|error|resend/i.test(c)) failed = true;
+                    if (/spin|isSending/i.test(c)) pending = true;
                     a = a.parentElement;
                 }
-                return {text: (el.innerText || '').trim().slice(0, 80), fromMe, failed};
+                const img = el.querySelector('img');
+                return {
+                    text: (el.innerText || '').trim().slice(0, 80),
+                    fromMe, failed, pending,
+                    imgs: el.querySelectorAll('img').length,
+                    src: img ? (img.getAttribute('src') || '') : '',
+                };
             });
         }""",
             limit,
@@ -551,6 +599,23 @@ INPUT_SELECTORS = (
     '[data-e2e="msg-input"] [contenteditable="true"]',
     '[data-e2e="msg-input"]',
     '[data-e2e="im-dialog"] [contenteditable="true"]',
+)
+
+# 表情按钮 / 表情面板候选：抖音压缩类名随版本变，按特征列多候选逐个试
+# （思路参考 douyin-auto-fire，选择器自行整理不照抄——它的类名同样会被抖音改掉）
+STICKER_BUTTONS = (
+    '[data-e2e="im-dialog"] [class*="MsgInput"][class*="iconAction"]',
+    '[data-e2e="im-dialog"] button[aria-label*="表情"]',
+    '[data-e2e="im-dialog"] [role="button"][aria-label*="表情"]',
+    '[data-e2e="im-dialog"] [title*="表情"]',
+    '[data-e2e="im-dialog"] [class*="emoji"][class*="Action"]',
+)
+STICKER_PANELS = (
+    '[data-e2e="im-dialog"] [class*="emojiPanel"]',
+    '[data-e2e="im-dialog"] [class*="EmojiPanel"]',
+    '[data-e2e="im-dialog"] [class*="emoji"][class*="Panel"]',
+    '[data-e2e="im-dialog"] [class*="stickerPanel"]',
+    '[data-e2e="im-dialog"] [class*="StickerPanel"]',
 )
 
 # Xvfb 容器里 Playwright 的真实鼠标事件会被页面吃掉（登录验证环节已实证），
@@ -743,3 +808,297 @@ def send_message(page, friend_name: str, text: str) -> tuple[bool, str, str]:
 
     _debug_shot(page, "no-echo")
     return False, "none", f"发送后 {SEND_WAIT_MS // 1000} 秒内未见气泡回显"
+
+
+# ----------------------------------------------------------- 原生表情（sticker）
+def _sticker_panel(page):
+    """当前可见的表情面板 locator；没有返回 None。"""
+    for sel in STICKER_PANELS:
+        try:
+            loc = page.locator(sel).first
+            if loc.count() and loc.is_visible():
+                return loc
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def _click_first_visible(page, selectors: tuple[str, ...]) -> bool:
+    """按候选选择器逐个 DOM 点击第一个可见元素；点到任意一个即返回 True。"""
+    for sel in selectors:
+        try:
+            btns = page.locator(sel)
+            target = None
+            for i in range(min(btns.count(), 6)):
+                b = btns.nth(i)
+                if b.is_visible():
+                    target = b
+                    break
+            if target is None:
+                continue
+            target.evaluate(_DOM_CLICK_JS)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            log.info("DOM 点击失败（%s）：%s", sel, type(exc).__name__)
+            continue
+    return False
+
+
+def _open_sticker_panel(page, *, wait_ms: int = 3000) -> bool:
+    """点表情按钮打开面板；面板已经开着就直接返回 True。"""
+    if _sticker_panel(page) is not None:
+        return True
+    for sel in STICKER_BUTTONS:
+        try:
+            btns = page.locator(sel)
+            target = None
+            for i in range(min(btns.count(), 6)):
+                b = btns.nth(i)
+                if b.is_visible():
+                    target = b
+                    break
+            if target is None:
+                continue
+            target.evaluate(_DOM_CLICK_JS)
+        except Exception as exc:  # noqa: BLE001
+            log.info("点表情按钮失败（%s）：%s", sel, type(exc).__name__)
+            continue
+        deadline = time.time() + wait_ms / 1000
+        while time.time() < deadline:
+            if _sticker_panel(page) is not None:
+                return True
+            page.wait_for_timeout(200)
+    return False
+
+
+# 面板里按名字定位表情项并用 DOM 事件点击。一次 evaluate 完成定位+点击，
+# 返回 dict（不带元素引用）：{clicked, reason?, how?, total?, avail?, src?}
+# 匹配顺序：desc/aria-label/title/alt 精确 → 包含 → 滚动面板重找 → fallback 序号。
+_LOCATE_STICKER_JS = r"""
+([name, fallbackIndex]) => {
+  const dlg = document.querySelector('[data-e2e="im-dialog"]');
+  if (!dlg) return {clicked: false, reason: '私信浮层不在 DOM 里'};
+  const panelSels = ['[class*="emojiPanel"]', '[class*="EmojiPanel"]',
+                     '[class*="emoji"][class*="Panel"]',
+                     '[class*="stickerPanel"]', '[class*="StickerPanel"]'];
+  let panel = null;
+  for (const s of panelSels) {
+    for (const p of dlg.querySelectorAll(s)) {
+      const st = getComputedStyle(p);
+      const r = p.getBoundingClientRect();
+      if (st.display !== 'none' && st.visibility !== 'hidden' && r.height > 40) {
+        panel = p;
+        break;
+      }
+    }
+    if (panel) break;
+  }
+  if (!panel) return {clicked: false, reason: '表情面板未打开'};
+
+  // 项候选：类名带 emojiItem/stickerItem 的节点，只留最外层（desc 也含
+  // "emojiItem" 子串，会把描述节点算进来）；一个都没有再退回 role=button/li
+  const collect = () => {
+    const raw = [...panel.querySelectorAll(
+      '[class*="emojiItem"], [class*="stickerItem"], [class*="StickerItem"]')];
+    const items = raw.filter(el => !raw.some(o => o !== el && o.contains(el)));
+    if (items.length) return items;
+    return [...panel.querySelectorAll('[role="button"], li')];
+  };
+  const descOf = (el) => {
+    const d = el.querySelector('[class*="Desc"], [class*="desc"]');
+    return d ? (d.innerText || '').trim() : '';
+  };
+  const labelsOf = (el) => [
+    el.getAttribute('aria-label'), el.getAttribute('title'),
+    el.getAttribute('alt'), descOf(el),
+  ].filter(Boolean);
+  const want = (name || '').trim();
+
+  const findByName = () => {
+    if (!want) return null;
+    const items = collect();
+    for (const el of items) {
+      if (labelsOf(el).some(v => v === want)) return {el: el, how: 'exact'};
+    }
+    for (const el of items) {
+      if (labelsOf(el).some(v => v.indexOf(want) >= 0)) return {el: el, how: 'partial'};
+    }
+    return null;
+  };
+
+  // 面板可能是虚拟渲染：没找到就滚一滚再找（最多三轮）
+  let found = null;
+  for (let round = 0; round < 4 && !found; round++) {
+    found = findByName();
+    if (found) break;
+    let sc = null;
+    if (panel.scrollHeight > panel.clientHeight + 10) {
+      sc = panel;
+    } else {
+      for (const c of panel.querySelectorAll('div')) {
+        const st = getComputedStyle(c);
+        if (c.scrollHeight > c.clientHeight + 10 && /(auto|scroll)/.test(st.overflowY)) {
+          sc = c;
+          break;
+        }
+      }
+    }
+    if (!sc) break;
+    sc.scrollTop += 320;
+  }
+
+  const items = collect();
+  let hit = null, how = '';
+  if (found) {
+    hit = found.el;
+    how = found.how;
+  } else {
+    const idx = Number(fallbackIndex);
+    if (Number.isInteger(idx) && idx >= 0 && idx < items.length) {
+      hit = items[idx];
+      how = 'index';
+    }
+  }
+  const avail = items.slice(0, 30)
+    .map(el => (labelsOf(el)[0] || '').trim()).filter(Boolean);
+  if (!hit) {
+    return {
+      clicked: false, total: items.length, avail: avail,
+      reason: want ? ('面板里没有「' + want + '」（可见 ' + items.length + ' 项）')
+                   : '未提供表情名且序号无效',
+    };
+  }
+  try { hit.scrollIntoView({block: 'nearest'}); } catch (e) {}
+
+  // DOM 事件驱动点击（Xvfb 容器里真实鼠标会被页面吃掉），打到项和两层祖先
+  const targets = [hit];
+  let p = hit.parentElement;
+  for (let i = 0; i < 2 && p; i++) { targets.push(p); p = p.parentElement; }
+  for (const t of targets) {
+    const r = t.getBoundingClientRect();
+    const base = {bubbles: true, cancelable: true, view: window,
+                  clientX: r.x + r.width / 2, clientY: r.y + r.height / 2};
+    for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+      const ev = type.startsWith('pointer')
+        ? new PointerEvent(type, Object.assign({pointerId: 1, isPrimary: true}, base))
+        : new MouseEvent(type, base);
+      t.dispatchEvent(ev);
+    }
+  }
+  const img = hit.querySelector('img');
+  return {clicked: true, how: how, total: items.length, avail: avail,
+          src: img ? (img.getAttribute('src') || '') : ''};
+}
+"""
+
+
+def _restore_composer(page) -> None:
+    """发表情后收尾：面板开着就再点一次表情按钮收起，焦点还给输入框。
+
+    不用 Escape——Escape 有概率被浮层当成「关闭私信」，后面回读火花的
+    find_conversation 就全没了；面板留着反而无害（读会话列表不受遮挡影响）。
+    """
+    try:
+        if _sticker_panel(page) is not None and _click_first_visible(page, STICKER_BUTTONS):
+            deadline = time.time() + 1.5
+            while time.time() < deadline and _sticker_panel(page) is not None:
+                page.wait_for_timeout(200)
+        box = _find_input(page)
+        if box:
+            box.evaluate("el => el.focus()")
+    except Exception:  # noqa: BLE001
+        log.debug("收尾恢复输入框失败（不影响已发送结果）")
+
+
+def send_sticker(page, friend_name: str, sticker_name: str,
+                 *, fallback_index: int | None = None) -> tuple[bool, str, str]:
+    """给指定好友发一个抖音原生表情（比心、续火花贴纸等）。
+
+    与 send_message 共用会话打开和标题校验；发送靠点表情面板里的项，
+    点完回读「自己新出现的、含图的气泡」。终态判定借鉴 douyin-auto-fire
+    的发送状态机简化版：连续两次采样都无失败标记、无转圈才算成功——
+    干净气泡出现一下就直接判成功会把「点了没发出去」和「发了还在转圈」
+    都误判成成功。
+
+    返回 (ok, evidence, detail)：evidence = page_echo / none。
+    """
+    sticker_name = str(sticker_name or "").strip()
+    if not sticker_name and fallback_index is None:
+        return False, "none", "表情名为空"
+
+    row, name = find_conversation(page, friend_name)
+    if row is None:
+        return False, "none", name
+
+    log.info("打开会话（发表情）：%s", name)
+    if not _open_chat(page, row, name):
+        return False, "none", "点击会话后聊天窗没有打开"
+    page.wait_for_timeout(1500)
+    title = _chat_title(page)
+    if title and _norm(title) != _norm(name):
+        return False, "none", f"聊天窗口对象不符：想要 {name}，实际 {title}"
+    if _find_input(page) is None:
+        return False, "none", "聊天窗已打开但找不到输入框"
+
+    # 基线：当前自己发出的含图气泡数。表情气泡没有文字，只能按图计数；
+    # 图片被 SPARKFLOW_BLOCK_IMAGES 拦掉也不影响——img 元素和 src 属性还在。
+    before = sum(1 for it in _bubbles(page, limit=20) if it["fromMe"] and it["imgs"] > 0)
+
+    try:
+        if not _open_sticker_panel(page):
+            _debug_shot(page, "no-sticker-panel")
+            return False, "none", "找不到表情按钮或表情面板未打开"
+
+        idx = -1 if fallback_index is None else int(fallback_index)
+        result = page.evaluate(_LOCATE_STICKER_JS, [sticker_name, idx])
+        if not isinstance(result, dict) or not result.get("clicked"):
+            reason = (result or {}).get("reason") or "表情项定位失败"
+            avail = (result or {}).get("avail") or []
+            if avail:
+                log.info("表情面板可见项（前 30）：%s", "、".join(avail))
+            _debug_shot(page, "sticker-not-found")
+            return False, "none", f"{reason}；可见表情名已列在运行日志"
+        log.info(
+            "已点击表情项（匹配方式 %s，面板共 %s 项）",
+            result.get("how"), result.get("total"),
+        )
+
+        start = time.time()
+        deadline = start + 16
+        clean = 0
+        saw_hit = False
+        enter_done = False
+        while time.time() < deadline:
+            page.wait_for_timeout(500)
+            hits = [it for it in _bubbles(page, limit=20)
+                    if it["fromMe"] and it["imgs"] > 0]
+            if len(hits) > before:
+                saw_hit = True
+                top = hits[0]  # 最新在前
+                if top["failed"]:
+                    _debug_shot(page, "sticker-failed")
+                    return False, "none", f"表情已发出但页面标记发送失败（{name}）"
+                if top["pending"]:
+                    clean = 0  # 还在转圈，等它转完再稳定采样
+                    continue
+                clean += 1
+                if clean >= 2:
+                    label = sticker_name or f"第 {fallback_index} 项"
+                    return True, "page_echo", f"已发送表情「{label}」给 {name}，页面已回显"
+            elif not enter_done and time.time() - start > 6:
+                # 6 秒没出气泡：个别版本点表情是先落到输入框再发，补一次回车兜底
+                enter_done = True
+                log.info("点表情 6 秒未见回显，补一次 DOM 回车兜底")
+                try:
+                    box = _find_input(page)
+                    if box:
+                        box.evaluate(_DOM_ENTER_JS)
+                except Exception:  # noqa: BLE001
+                    pass
+
+        _debug_shot(page, "sticker-no-echo")
+        if saw_hit:
+            return False, "none", f"表情气泡出现过但一直未确认稳定（{name}）"
+        return False, "none", f"点表情后 16 秒内未见气泡回显（{name}）"
+    finally:
+        _restore_composer(page)
