@@ -19,13 +19,27 @@ class _FakeEntry:
         return None
 
 
+class _FakeContext:
+    """假 context：模拟 profile 里有没有登录 cookie（2026-12-08 预检用）。"""
+
+    def __init__(self, *, logged_in: bool):
+        names = ["sessionid"] if logged_in else ["passport_csrf_token"]
+        self._cookies = [{"name": n} for n in names]
+
+    def cookies(self):
+        return list(self._cookies)
+
+
 class _FakePage:
     """可脚本化的假页面：记录 goto 顺序，私信入口有无可控。"""
 
-    def __init__(self, *, has_entry: bool):
+    def __init__(self, *, has_entry: bool, logged_in_cookie: bool | None = None):
         self.gotos: list[str] = []
         self.has_entry = has_entry
         self.mouse = self
+        # None 表示没有 context —— 走老的页面判定，兼容旧测试
+        self.context = _FakeContext(logged_in=logged_in_cookie) \
+            if logged_in_cookie is not None else None
         # 每次 goto 一段：该页上 im-entry 轮询了几轮（回归护栏用）
         self.poll_rounds: list[int] = []
 
@@ -46,6 +60,16 @@ class _FakePage:
 
     def click(self, x, y):
         pass
+
+    def locator(self, sel):
+        class _Empty:
+            def count(self):
+                return 0
+
+            def nth(self, i):
+                raise AssertionError("no node")
+
+        return _Empty()
 
 
 def _state(name: str) -> C.LoginState:
@@ -94,6 +118,37 @@ class TestOpenImEntryChain(unittest.TestCase):
             st = C.open_im(page, block_images=True)
         self.assertEqual(st.state, "need_login")
         self.assertEqual(page.gotos, [C.LOGIN_URL])
+
+
+class TestOpenImLoginPrecheck(unittest.TestCase):
+    """2026-12-08：NAS 轻入口复现的定位与修复。"""
+
+    def test_no_cookie_fails_fast_without_any_navigation(self):
+        # profile 无登录 cookie：秒判 need_login，不再空等 3 轮入口轮询
+        page = _FakePage(has_entry=False, logged_in_cookie=False)
+        with patch.object(C, "detect_login", return_value=_state("unknown")) as det:
+            st = C.open_im(page, block_images=True)
+        self.assertEqual(st.state, "need_login")
+        self.assertIn("cookie", st.detail)
+        self.assertEqual(page.gotos, [])
+        det.assert_not_called()
+
+    def test_clicked_no_conversation_reloads_light_not_home(self):
+        # 入口找到并点开、会话列表没出（NAS 日志的真实症状）：重载轻入口，
+        # 不再回退信息流最重的首页白扔 40 秒
+        page = _FakePage(has_entry=True, logged_in_cookie=True)
+        with patch.object(C, "detect_login", return_value=_state("unknown")):
+            st = C.open_im(page, block_images=True)
+        self.assertEqual(st.state, "unknown")
+        self.assertEqual(page.gotos, [C.LOGIN_URL, C.LOGIN_URL, C.LOGIN_URL])
+
+    def test_entry_missing_still_falls_back_to_home(self):
+        # 入口确实没渲染（detail 以"私信入口"开头）：保留回退首页的老路径
+        page = _FakePage(has_entry=False, logged_in_cookie=True)
+        with patch.object(C, "detect_login", return_value=_state("unknown")):
+            st = C.open_im(page, block_images=True)
+        self.assertEqual(st.state, "unknown")
+        self.assertEqual(page.gotos, [C.LOGIN_URL, C.HOME_URL, C.HOME_URL])
 
 
 if __name__ == "__main__":

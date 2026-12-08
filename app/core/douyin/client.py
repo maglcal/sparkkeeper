@@ -104,6 +104,78 @@ def _visible_text(page, limit: int = 800) -> str:
         return ""
 
 
+# profile 里真正代表"已登录"的 cookie（与 session.SESSION_COOKIE_NAMES 一致，
+# 这里本地复制一份，避免 client <-> session 互相 import）。
+_LOGIN_COOKIE_NAMES = ("sessionid", "sessionid_ss", "sid_tt")
+
+
+def _has_login_cookie(page) -> bool | None:
+    """从已打开的 context 直接读 cookie，不依赖页面渲染。
+
+    返回 True/False；读不到 context（测试假页面、CDP 引擎）时返回 None，
+    调用方遇到 None 走原来的页面判定，保证老链路不变。
+    """
+    try:
+        ctx = getattr(page, "context", None)
+        if ctx is None:
+            return None
+        names = {c.get("name") for c in ctx.cookies()}
+    except Exception:  # noqa: BLE001
+        return None
+    return bool(names & set(_LOGIN_COOKIE_NAMES))
+
+
+def _im_scene(page, tag: str) -> str:
+    """私信失败现场取证（2026-12-08）。
+
+    NAS 上"轻入口点得开、会话列表却不出"，本地却秒出——差别不在等待时长，
+    在页面到底渲染成了什么样。这里把 URL / cookie / 页面文字 / iframe / 关键
+    节点可见性一次性打进日志，下次不用靠猜，也不用先存图再肉眼看。
+    全程 try/except，任何一项取不到都不影响主流程。
+    """
+    parts: list[str] = [f"scene={tag}"]
+
+    def _grab(label: str, fn) -> None:
+        try:
+            parts.append(f"{label}={fn()}")
+        except Exception as exc:  # noqa: BLE001
+            parts.append(f"{label}=<{type(exc).__name__}>")
+
+    _grab("url", lambda: getattr(page, "url", "") or "")
+
+    def _cookies() -> str:
+        ctx = getattr(page, "context", None)
+        if ctx is None:
+            return "<no context>"
+        return ",".join(sorted(c.get("name", "") for c in ctx.cookies()))
+
+    _grab("cookies", _cookies)
+
+    def _body() -> str:
+        return _visible_text(page, 1200) or "<empty>"
+
+    parts.append("body=" + _body())
+
+    def _frames() -> str:
+        frames = getattr(page, "frames", None) or []
+        return " | ".join(f.url for f in frames[1:6]) or "<no iframe>"
+
+    _grab("iframes", _frames)
+
+    for label, sel in (("entry", IM_ENTRY), ("dialog", IM_DIALOG), ("conv", CONV_ITEM)):
+        def _node(sel=sel) -> str:
+            loc = page.locator(sel)
+            n = loc.count()
+            vis = sum(1 for i in range(min(n, 5)) if loc.nth(i).is_visible())
+            return f"count={n},visible={vis}"
+
+        _grab(label, _node)
+
+    msg = "; ".join(parts)
+    log.warning("私信现场取证 %s", msg)
+    return msg
+
+
 # --------------------------------------------------------------- 登录
 def detect_login(page) -> LoginState:
     """判断是否已登录。以"会话列表里有项"为准。
@@ -226,9 +298,24 @@ def open_im(page, *, wait_ms: int = OPEN_IM_WAIT_MS, block_images: bool | None =
         block_images = os.getenv("SPARKFLOW_BLOCK_IMAGES", "1").strip().lower() \
             not in ("0", "false", "no", "off")
 
+    # 登录态预检（2026-12-08）：profile 里没有 sessionid/sessionid_ss/sid_tt，
+    # 就不是"渲染慢"，是压根没登录。旧代码这时会空等 3×（6 秒+40 秒）≈2 分钟，
+    # 最后报一句含糊的 unknown——用户以为程序卡了，其实是该重新扫码。
+    # cookie 直接读自 context，不依赖页面渲染，毫秒级；读不到（测试假页面）
+    # 返回 None，走原来的页面判定，行为不变。
+    cookie = _has_login_cookie(page)
+    if cookie is False:
+        log.warning("profile 无登录 cookie，直接判未登录（免空等入口轮询）")
+        return LoginState("need_login", "profile 里没有登录 cookie，请重新扫码")
+
     def _attempt(url: str, entry_rounds: int) -> LoginState:
         log.info("打开抖音页面 %s", url)
-        block_resources(page, images=block_images, third_party_docs=True)
+        # third_party_docs 从 True 改回 False（2026-12-08）：登录弹层/
+        # 安全验证组件可能在非抖音域的 iframe 里，拦掉后页面既没有会话列表
+        # 也没有登录提示，detect_login 只能报 unknown——正是 NAS 日志的症状。
+        # 首页多出来的第三方渲染进程靠 video/media 拦截 + 单渲染进程限制兜底，
+        # 不靠这条误伤范围极大的 document 拦截。
+        block_resources(page, images=block_images, third_party_docs=False)
         page.goto(url, wait_until="domcontentloaded", timeout=45000)
         page.wait_for_timeout(6000)
 
@@ -257,8 +344,8 @@ def open_im(page, *, wait_ms: int = OPEN_IM_WAIT_MS, block_images: bool | None =
                 return state
             if state.state == "need_login":
                 return LoginState("need_login", state.detail)
-            # 报实际落地 URL（可能被重定向过），回退日志一眼分清
-            # "渲染慢"还是"user/self 根本没落到位"
+            # 留现场：到底重定向到哪、有没有登录组件被拦，日志一次说清
+            _im_scene(page, f"no-entry:{entry_rounds * 2}s:{url}")
             landed = getattr(page, "url", None) or url
             return LoginState("unknown", f"私信入口 {entry_rounds * 2} 秒未渲染（{landed}）")
         try:
@@ -283,6 +370,11 @@ def open_im(page, *, wait_ms: int = OPEN_IM_WAIT_MS, block_images: bool | None =
             # 会话列表有时要等接口回来才渲染
             page.wait_for_timeout(5000)
             state = detect_login(page)
+        if state.state != "logged_in":
+            # 关键分支（2026-12-08 日志里 detail="既没看到会话列表，也没看到
+            # 登录提示"就是这里）：入口点开了却没会话。留现场取证，区分
+            # "登录组件被拦/页面重定向"和"接口慢"，不再只丢一句空话。
+            _im_scene(page, f"clicked-no-conv:{url}")
         return state
 
     # 轻入口给 20 轮（约 40 秒 + 6 秒首等），与首页同预算：登录态个人主页
@@ -290,15 +382,27 @@ def open_im(page, *, wait_ms: int = OPEN_IM_WAIT_MS, block_images: bool | None =
     # 就被判死回退——慢机上轻页面也要 40 秒级。给少了每轮都白加载最重的
     # 信息流，轻入口等于白引入。
     state = _attempt(LOGIN_URL, entry_rounds=20)
-    if state.state == "unknown":
-        # detail 带落地 URL：真回退时一眼分清"渲染慢"还是"重定向走了"
+    # 会话列表没渲染 ≠ 入口没渲染：只有"入口没渲染"才值得回退首页换页面，
+    # "点了入口没会话"回退也只会重演一遍，白扔一轮 40 秒（2026-12-08 结论）。
+    # detail 以"私信入口"开头 = 入口缺失；其余（含"既没看到会话列表…"）=
+    # 入口点开了但会话没出，这类只重载轻入口，不碰信息流最重的首页。
+    entry_missing = state.state == "unknown" and state.detail.startswith("私信入口")
+    if entry_missing:
         log.info("轻入口 user/self 没渲染出私信入口（%s），回退推荐首页 %s",
                  state.detail, HOME_URL)
         state = _attempt(HOME_URL, entry_rounds=20)
+    elif state.state == "unknown":
+        log.info("轻入口私信浮层未出会话（%s），重载轻入口重试一次", state.detail)
+        state = _attempt(LOGIN_URL, entry_rounds=20)
+
     if state.state == "unknown":
-        # 偶发：页面没渲染出来；重载再试一次
-        log.warning("私信浮层识别为 unknown，重载首页重试一次")
-        state = _attempt(HOME_URL, entry_rounds=20)
+        # 偶发页面没渲染；同样按入口是否缺失决定重载哪个页面，不再无条件回首页
+        if entry_missing:
+            log.warning("私信浮层识别为 unknown，重载首页重试一次")
+            state = _attempt(HOME_URL, entry_rounds=20)
+        else:
+            log.warning("私信浮层未出会话，重载轻入口重试一次")
+            state = _attempt(LOGIN_URL, entry_rounds=20)
     log.info("私信浮层状态：%s %s", state.state, state.detail)
     return state
 
