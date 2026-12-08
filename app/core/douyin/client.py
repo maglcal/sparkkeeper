@@ -37,6 +37,16 @@ LOGIN_URL = "https://www.douyin.com/user/self?from_tab_name=main&showTab=recomme
 LOGIN_URL_FALLBACK = "https://www.douyin.com/?modal_id=login"
 
 IM_ENTRY = '[data-e2e="im-entry"]'
+# 抖音 2026-12 改版（NAS 现场 2026-12-08 取证）：部分 profile 顶栏私信入口的
+# data-e2e="im-entry" 消失（count=0），但 body 文本里顶栏"通知 消息 投稿"
+# 明明白白有"消息"两字——不是没渲染，是选择器过时。按优先级逐个试，最后用
+# 文字精确匹配兜底。保留 IM_ENTRY 原值给 login.py 用，别动它。
+IM_ENTRY_CANDIDATES = (
+    IM_ENTRY,                                              # 老版（本地秒出的结构）
+    '[data-e2e="message-entry"]',                          # 可能的改版值
+    '[data-e2e="msg-entry"]',
+    'xpath=//*[normalize-space(text())="消息"]/..',        # 顶栏"消息"的可点父容器
+)
 IM_DIALOG = '[data-e2e="im-dialog"]'
 CONV_ITEM = '[data-e2e="conversation-item"]'
 CONV_TITLE = '[class*="Itemtitle"]'
@@ -125,6 +135,25 @@ def _has_login_cookie(page) -> bool | None:
     return bool(names & set(_LOGIN_COOKIE_NAMES))
 
 
+def _find_im_entry(page):
+    """按 IM_ENTRY_CANDIDATES 顺序找私信入口，返回第一个可见元素。
+
+    抖音不同 profile 命中不同 DOM 结构（A/B 灰度，cookie 里有 strategyABtestKey）：
+    本地 profile 是老版 data-e2e="im-entry"，NAS 上的 profile 这个属性整个没了，
+    但顶栏"消息"文字一定在。逐个候选试、取可见节点，谁先中谁上。
+    """
+    for sel in IM_ENTRY_CANDIDATES:
+        try:
+            loc = page.locator(sel)
+            for i in range(min(loc.count(), 5)):
+                node = loc.nth(i)
+                if node.is_visible():
+                    return node
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
 def _im_scene(page, tag: str) -> str:
     """私信失败现场取证（2026-12-08）。
 
@@ -162,14 +191,17 @@ def _im_scene(page, tag: str) -> str:
 
     _grab("iframes", _frames)
 
-    for label, sel in (("entry", IM_ENTRY), ("dialog", IM_DIALOG), ("conv", CONV_ITEM)):
-        def _node(sel=sel) -> str:
-            loc = page.locator(sel)
-            n = loc.count()
-            vis = sum(1 for i in range(min(n, 5)) if loc.nth(i).is_visible())
-            return f"count={n},visible={vis}"
+    def _node_count(sel: str) -> str:
+        loc = page.locator(sel)
+        n = loc.count()
+        vis = sum(1 for i in range(min(n, 5)) if loc.nth(i).is_visible())
+        return f"count={n},visible={vis}"
 
-        _grab(label, _node)
+    # 入口候选逐个取证：一眼看出是老选择器过时还是新入口也没出
+    for i, sel in enumerate(IM_ENTRY_CANDIDATES):
+        _grab(f"entry{i}", lambda sel=sel: _node_count(sel))
+    for label, sel in (("dialog", IM_DIALOG), ("conv", CONV_ITEM)):
+        _grab(label, lambda sel=sel: _node_count(sel))
 
     msg = "; ".join(parts)
     log.warning("私信现场取证 %s", msg)
@@ -328,7 +360,7 @@ def open_im(page, *, wait_ms: int = OPEN_IM_WAIT_MS, block_images: bool | None =
         entry = None
         for _ in range(entry_rounds):
             try:
-                entry = page.query_selector(IM_ENTRY)
+                entry = _find_im_entry(page)
             except Exception:  # noqa: BLE001
                 entry = None
             if entry is not None:

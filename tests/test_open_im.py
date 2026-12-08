@@ -6,6 +6,7 @@
 轻页面，找不到入口再回退首页保底。
 """
 import unittest
+from contextlib import ExitStack
 from unittest.mock import patch
 
 from core.douyin import client as C
@@ -40,7 +41,7 @@ class _FakePage:
         # None 表示没有 context —— 走老的页面判定，兼容旧测试
         self.context = _FakeContext(logged_in=logged_in_cookie) \
             if logged_in_cookie is not None else None
-        # 每次 goto 一段：该页上 im-entry 轮询了几轮（回归护栏用）
+        # 每次 goto 一段：该页上私信入口轮询了几轮（回归护栏用）
         self.poll_rounds: list[int] = []
 
     def goto(self, url, **kw):
@@ -54,8 +55,6 @@ class _FakePage:
         pass
 
     def query_selector(self, sel):
-        if self.poll_rounds:
-            self.poll_rounds[-1] += 1
         return _FakeEntry() if self.has_entry else None
 
     def click(self, x, y):
@@ -69,6 +68,9 @@ class _FakePage:
             def nth(self, i):
                 raise AssertionError("no node")
 
+            def inner_text(self, **kw):
+                raise RuntimeError("no body")
+
         return _Empty()
 
 
@@ -76,29 +78,49 @@ def _state(name: str) -> C.LoginState:
     return C.LoginState(name, name)
 
 
-class TestOpenImEntryChain(unittest.TestCase):
+class _OpenImMixin:
+    """统一跑 open_im：把 _find_im_entry / detect_login 打桩。
+
+    入口查找已从 query_selector(IM_ENTRY) 改成 _find_im_entry（多候选），
+    假页面靠 patch 这个函数模拟"入口有没有"，并在每轮给 poll_rounds 计数。
+    """
+
+    def _run(self, page, detect):
+        def fake_find(pg):
+            if pg.poll_rounds:
+                pg.poll_rounds[-1] += 1
+            return _FakeEntry() if pg.has_entry else None
+
+        stack = ExitStack()
+        stack.enter_context(patch.object(C, "_find_im_entry", side_effect=fake_find))
+        if isinstance(detect, list):
+            det = stack.enter_context(patch.object(C, "detect_login", side_effect=detect))
+        else:
+            det = stack.enter_context(patch.object(C, "detect_login", return_value=detect))
+        with stack:
+            state = C.open_im(page, block_images=True)
+        return state, det
+
+
+class TestOpenImEntryChain(_OpenImMixin, unittest.TestCase):
     def test_light_entry_alone_when_dialog_opens(self):
         # 轻页面上就能找到私信入口：全程只 goto 一次 user/self，不碰推荐首页
         page = _FakePage(has_entry=True)
-        with patch.object(C, "detect_login",
-                          side_effect=[_state("unknown"), _state("logged_in")]):
-            st = C.open_im(page, block_images=True)
+        st, _ = self._run(page, [_state("unknown"), _state("logged_in")])
         self.assertEqual(st.state, "logged_in")
         self.assertEqual(page.gotos, [C.LOGIN_URL])
 
     def test_logged_in_on_arrival_single_goto(self):
         # 会话列表直接可见（浮层已开）：一次导航就结束
         page = _FakePage(has_entry=False)
-        with patch.object(C, "detect_login", return_value=_state("logged_in")):
-            st = C.open_im(page, block_images=True)
+        st, _ = self._run(page, _state("logged_in"))
         self.assertEqual(st.state, "logged_in")
         self.assertEqual(page.gotos, [C.LOGIN_URL])
 
     def test_falls_back_to_home_when_light_entry_has_no_im(self):
         # 轻页面渲染不出私信入口 → 回退推荐首页；首页也 unknown → 重载一次
         page = _FakePage(has_entry=False)
-        with patch.object(C, "detect_login", return_value=_state("unknown")):
-            st = C.open_im(page, block_images=True)
+        st, _ = self._run(page, _state("unknown"))
         self.assertEqual(st.state, "unknown")
         self.assertEqual(page.gotos, [C.LOGIN_URL, C.HOME_URL, C.HOME_URL])
 
@@ -107,27 +129,24 @@ class TestOpenImEntryChain(unittest.TestCase):
         # 23:04:10 进 user/self、23:04:48 就被判"没渲染"回退——预算不足误判
         # 和当年"2.5 秒判死弹层"是同一类错误。轻入口必须与首页同档 20 轮。
         page = _FakePage(has_entry=False)
-        with patch.object(C, "detect_login", return_value=_state("unknown")):
-            C.open_im(page, block_images=True)
+        self._run(page, _state("unknown"))
         self.assertEqual(page.poll_rounds, [20, 20, 20])
 
     def test_need_login_never_falls_back(self):
         # 明确未登录：哪级命中都直接返回，不能再浪费一轮首页导航
         page = _FakePage(has_entry=False)
-        with patch.object(C, "detect_login", return_value=_state("need_login")):
-            st = C.open_im(page, block_images=True)
+        st, _ = self._run(page, _state("need_login"))
         self.assertEqual(st.state, "need_login")
         self.assertEqual(page.gotos, [C.LOGIN_URL])
 
 
-class TestOpenImLoginPrecheck(unittest.TestCase):
+class TestOpenImLoginPrecheck(_OpenImMixin, unittest.TestCase):
     """2026-12-08：NAS 轻入口复现的定位与修复。"""
 
     def test_no_cookie_fails_fast_without_any_navigation(self):
         # profile 无登录 cookie：秒判 need_login，不再空等 3 轮入口轮询
         page = _FakePage(has_entry=False, logged_in_cookie=False)
-        with patch.object(C, "detect_login", return_value=_state("unknown")) as det:
-            st = C.open_im(page, block_images=True)
+        st, det = self._run(page, _state("unknown"))
         self.assertEqual(st.state, "need_login")
         self.assertIn("cookie", st.detail)
         self.assertEqual(page.gotos, [])
@@ -137,18 +156,77 @@ class TestOpenImLoginPrecheck(unittest.TestCase):
         # 入口找到并点开、会话列表没出（NAS 日志的真实症状）：重载轻入口，
         # 不再回退信息流最重的首页白扔 40 秒
         page = _FakePage(has_entry=True, logged_in_cookie=True)
-        with patch.object(C, "detect_login", return_value=_state("unknown")):
-            st = C.open_im(page, block_images=True)
+        st, _ = self._run(page, _state("unknown"))
         self.assertEqual(st.state, "unknown")
         self.assertEqual(page.gotos, [C.LOGIN_URL, C.LOGIN_URL, C.LOGIN_URL])
 
     def test_entry_missing_still_falls_back_to_home(self):
         # 入口确实没渲染（detail 以"私信入口"开头）：保留回退首页的老路径
         page = _FakePage(has_entry=False, logged_in_cookie=True)
-        with patch.object(C, "detect_login", return_value=_state("unknown")):
-            st = C.open_im(page, block_images=True)
+        st, _ = self._run(page, _state("unknown"))
         self.assertEqual(st.state, "unknown")
         self.assertEqual(page.gotos, [C.LOGIN_URL, C.HOME_URL, C.HOME_URL])
+
+
+class TestFindImEntryCandidates(unittest.TestCase):
+    """2026-12-08 根因：抖音改版后 data-e2e="im-entry" 在某些 profile 上消失。"""
+
+    def _page(self, hits: dict):
+        """按选择器命中数造一个假 page，记录 _find_im_entry 试过哪些候选。"""
+        class _Node:
+            def __init__(self, visible=True):
+                self._visible = visible
+
+            def is_visible(self):
+                return self._visible
+
+        class _Loc:
+            def __init__(self, n, visible=True):
+                self._n = n
+                self._visible = visible
+
+            def count(self):
+                return self._n
+
+            def nth(self, i):
+                return _Node(self._visible)
+
+        class _P:
+            def __init__(self):
+                self.tried = []
+
+            def locator(self, sel):
+                self.tried.append(sel)
+                n, visible = hits.get(sel, (0, False))
+                return _Loc(n, visible)
+
+        return _P()
+
+    def test_old_e2e_short_circuits(self):
+        # 本地老结构：第一个候选就命中，不再试后面的
+        page = self._page({C.IM_ENTRY: (1, True)})
+        self.assertIsNotNone(C._find_im_entry(page))
+        self.assertEqual(page.tried, [C.IM_ENTRY])
+
+    def test_text_candidate_finds_entry_when_old_e2e_gone(self):
+        # NAS 新结构：老 data-e2e count=0，但顶栏"消息"文字父容器命中
+        text_sel = C.IM_ENTRY_CANDIDATES[-1]
+        page = self._page({C.IM_ENTRY: (0, False), text_sel: (1, True)})
+        self.assertIsNotNone(C._find_im_entry(page))
+        # 逐个试到文字候选才停（中间两个 data-e2e 候选也试过，count=0）
+        self.assertEqual(page.tried, list(C.IM_ENTRY_CANDIDATES))
+        self.assertEqual(page.tried[-1], text_sel)
+
+    def test_invisible_node_is_skipped(self):
+        # 节点在 DOM 里但不可见（浮层缓存）不算入口，继续试到文字候选
+        page = self._page({C.IM_ENTRY: (1, False), C.IM_ENTRY_CANDIDATES[-1]: (1, True)})
+        self.assertIsNotNone(C._find_im_entry(page))
+        self.assertEqual(page.tried, list(C.IM_ENTRY_CANDIDATES))
+
+    def test_all_missing_returns_none(self):
+        page = self._page({})
+        self.assertIsNone(C._find_im_entry(page))
+        self.assertEqual(page.tried, list(C.IM_ENTRY_CANDIDATES))
 
 
 if __name__ == "__main__":
