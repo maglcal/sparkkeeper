@@ -76,7 +76,19 @@ def _debug_shot(page, tag: str) -> None:
     except Exception:  # noqa: BLE001
         log.exception("保存发送失败截图失败（不影响主流程）")
 
-LOGIN_TEXTS = ("扫码登录", "验证码登录", "手机号登录", "登录后查看")
+# 抖音 2026-12 登录/验证墙文案（本地探针 2026-12-08 实测：点顶栏"消息"后
+# 依次弹「登录后即可查看私信消息/立即登录」→「登录双重验证…接收短信验证码/
+# 手机刷脸验证/验证登录密码」）。旧词表只有"登录后查看"，匹配不上
+# "登录后即可查看私信消息"，导致明明弹了登录墙却报 unknown 空转三轮。
+LOGIN_TEXTS = (
+    "扫码登录", "验证码登录", "手机号登录", "登录后查看", "立即登录",
+    "登录后即可查看私信消息", "登录后即可查看", "登录后即可观看",
+    "登录双重验证", "当前账号已开启登录双重验证", "接收短信验证码",
+    "短信验证码", "手机刷脸验证", "验证登录密码", "短信已发送至",
+    "请完成验证", "未完成验证", "完成验证", "身份验证", "安全验证",
+)
+# 这些词单独出现不足以判 need_login（"验证"太泛），只作 LOGIN_TEXTS 之外的
+# 二次确认：命中 2 个及以上才认，避免误伤正常私信页面里的某个"验证"字样。
 ZWSP = "\u200b\u200c\u200d"
 
 
@@ -180,8 +192,13 @@ def _im_scene(page, tag: str) -> str:
 
     _grab("cookies", _cookies)
 
+    # 个人主页正文就有 1000+ 字，登录/验证弹层在文档尾部——1200 字截断会
+    # 把真正的提示丢掉（2026-12-08 NAS 日志就是这样误判成 unknown）。提到
+    # 3500 字，并在末尾附命中词，日志一眼看清是不是弹了验证墙。
     def _body() -> str:
-        return _visible_text(page, 1200) or "<empty>"
+        text = _visible_text(page, 3500)
+        hit = [h for h in LOGIN_TEXTS if h in text]
+        return (text or "<empty>") + (f" [LOGIN_HIT={hit}]" if hit else "")
 
     parts.append("body=" + _body())
 
@@ -190,6 +207,15 @@ def _im_scene(page, tag: str) -> str:
         return " | ".join(f.url for f in frames[1:6]) or "<no iframe>"
 
     _grab("iframes", _frames)
+
+    def _pages() -> str:
+        ctx = getattr(page, "context", None)
+        if ctx is None:
+            return "<no context>"
+        pages = getattr(ctx, "pages", None) or []
+        return f"n={len(pages)} | " + " | ".join((getattr(pg, "url", "") or "")[:100] for pg in pages[:6])
+
+    _grab("pages", _pages)
 
     def _node_count(sel: str) -> str:
         loc = page.locator(sel)
@@ -202,6 +228,18 @@ def _im_scene(page, tag: str) -> str:
         _grab(f"entry{i}", lambda sel=sel: _node_count(sel))
     for label, sel in (("dialog", IM_DIALOG), ("conv", CONV_ITEM)):
         _grab(label, lambda sel=sel: _node_count(sel))
+
+    # 页面上所有 im/msg/conv/dialog 相关的 data-e2e —— 浮层若换了结构，
+    # 这里能直接看到新 e2e 名（本地探针就是靠这条看清 im-entry 内层是
+    # something-button）。下次 NAS 再失败，不用再猜浮层用的是哪套属性。
+    def _all_e2e() -> str:
+        js = ("() => [...new Set([...document.querySelectorAll('[data-e2e]')]"
+              ".map(e => e.getAttribute('data-e2e')))]"
+              ".filter(x => /im|msg|message|conv|dialog|something/i.test(x||'')).slice(0,40)")
+        val = page.evaluate(js)
+        return ",".join(val) if val else "<none>"
+
+    _grab("e2e", _all_e2e)
 
     msg = "; ".join(parts)
     log.warning("私信现场取证 %s", msg)
@@ -225,10 +263,12 @@ def detect_login(page) -> LoginState:
     except Exception:  # noqa: BLE001
         pass
 
-    text = _visible_text(page)
+    # 登录墙/验证弹层常在文档尾部（个人主页正文很长），800 字读不到——
+    # 本地探针实测验证文案在第 1200 字之后。提到 3000 字再匹配。
+    text = _visible_text(page, 3000)
     for hint in LOGIN_TEXTS:
         if hint in text:
-            return LoginState("need_login", f"页面提示「{hint}」")
+            return LoginState("need_login", f"页面提示「{hint}」，请重新登录或完成验证")
     return LoginState("unknown", "既没看到会话列表，也没看到登录提示")
 
 

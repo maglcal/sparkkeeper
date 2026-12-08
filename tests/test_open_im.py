@@ -229,5 +229,70 @@ class TestFindImEntryCandidates(unittest.TestCase):
         self.assertEqual(page.tried, list(C.IM_ENTRY_CANDIDATES))
 
 
+class TestDetectLoginWallTexts(unittest.TestCase):
+    """2026-12-08 根因二：登录墙文案匹配不上，误报 unknown 空转。
+
+    本地探针实测：点顶栏"消息"后弹的是登录双重验证墙，文案是
+    「登录后即可查看私信消息/立即登录/接收短信验证码」——旧词表
+    ("扫码登录","验证码登录","手机号登录","登录后查看") 一条都不匹配。
+    """
+
+    def _page_with_text(self, text: str, *, conv_visible: bool = False):
+        """假 page：body.inner_text 返回 text，会话列表按 conv_visible 定。"""
+        class _Conv:
+            def count(self):
+                return 1 if conv_visible else 0
+
+            def nth(self, i):
+                class _Row:
+                    def is_visible(self):
+                        return conv_visible
+                return _Row()
+
+        class _Body:
+            def inner_text(self, **kw):
+                return text
+
+        class _P:
+            def locator(self, sel):
+                if sel == C.CONV_ITEM:
+                    return _Conv()
+                if sel == "body":
+                    return _Body()
+                raise AssertionError(f"unexpected selector {sel}")
+
+        return _P()
+
+    def test_new_im_login_wall_text_detected(self):
+        # 抖音新私信登录墙：旧词表匹配不上，新词表必须命中
+        text = "搜索\n充钻石\n通知\n消息\n登录后即可查看私信消息\n立即登录\n投稿"
+        st = C.detect_login(self._page_with_text(text))
+        self.assertEqual(st.state, "need_login")
+        self.assertIn("重新登录", st.detail)
+
+    def test_two_factor_verify_text_detected(self):
+        # 二次验证弹层：本地探针点消息 6 秒后真会出现这段
+        text = "作品\n推荐\n" + "x" * 1500 + "\n登录双重验证\n当前账号已开启登录双重验证，本次登录需额外进行一次身份确认\n接收短信验证码\n手机刷脸验证\n验证登录密码"
+        st = C.detect_login(self._page_with_text(text))
+        self.assertEqual(st.state, "need_login")
+        self.assertIn("验证", st.detail)
+
+    def test_text_beyond_800_chars_detected(self):
+        # 验证文案在 1500 字之后：旧 limit=800 读不到，新 limit=3000 必须读到
+        text = "个人主页\n" + "内" * 2000 + "\n短信已发送至 176******79"
+        st = C.detect_login(self._page_with_text(text))
+        self.assertEqual(st.state, "need_login")
+
+    def test_conv_visible_wins_over_login_text(self):
+        # 会话可见时优先判已登录（缓存 DOM 里可能残留登录墙文本）
+        text = "会话列表\n扫码登录"
+        st = C.detect_login(self._page_with_text(text, conv_visible=True))
+        self.assertEqual(st.state, "logged_in")
+
+    def test_no_conv_no_login_text_is_unknown(self):
+        st = C.detect_login(self._page_with_text("精选\n推荐\n关注\n朋友"))
+        self.assertEqual(st.state, "unknown")
+
+
 if __name__ == "__main__":
     unittest.main()
