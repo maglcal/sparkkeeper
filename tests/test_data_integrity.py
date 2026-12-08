@@ -203,6 +203,34 @@ def test_claim_blocks_after_sent(tmp_path):
     assert store.claim("a", "t", "2026-06-01", 3) is False, "已发送当天不再重发"
 
 
+def test_force_claim_allow_resend_after_sent(tmp_path):
+    """手动「立即执行」勾了忽略时间点后，已发/次数用尽的目标必须能重占。
+
+    2026-12-08 现场 bug：force 轮没把 force 传给 claim，当天 6 个 sent 目标
+    全被去重挡住，界面显示发送0/失败0/待核验0，与文案"当天已发也会再发一条"
+    矛盾。force 要绕开 sent/次数用尽/冷却，但不能抢 in_flight。
+    """
+    store = StateStore(str(tmp_path / "state.db"))
+    assert store.claim("a", "t", "2026-06-01", 3) is True
+    assert store.finish("a", "t", "2026-06-01", 1, "sent", "dom", "ok") is True
+    # 普通定时轮仍被挡
+    assert store.claim("a", "t", "2026-06-01", 3) is False
+    # force 轮放行，generation 递增（CAS 仍有效）
+    assert store.claim("a", "t", "2026-06-01", 3, force=True) is True
+    assert store.get("a", "t", "2026-06-01")["generation"] == 2
+    # force 重占后就是 in_flight：再 force 也不能抢正在发送的目标
+    assert store.claim("a", "t", "2026-06-01", 3, force=True) is False
+
+
+def test_force_claim_allow_exhausted_and_cooling(tmp_path):
+    """force 还要绕开失败次数上限与冷却间隔。"""
+    store = StateStore(str(tmp_path / "state.db"))
+    assert store.claim("a", "t", "2026-06-01", 1) is True
+    assert store.finish("a", "t", "2026-06-01", 1, "failed", "none", "err") is True
+    assert store.claim("a", "t", "2026-06-01", 1) is False, "次数用尽+冷却：定时轮挡住"
+    assert store.claim("a", "t", "2026-06-01", 1, force=True) is True, "force 轮无视次数/冷却放行"
+
+
 def test_wal_is_set_once_not_per_connection(tmp_path):
     """journal_mode 是库级持久属性；每条连接都设会在并发写下报 readonly database。"""
     store = StateStore(str(tmp_path / "state.db"))

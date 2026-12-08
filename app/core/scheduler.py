@@ -118,7 +118,8 @@ class Scheduler:
                     # 旧实现让 IntegrityError 冒到 run_tasks 外层，当天所有目标全废。
                     try:
                         claimed = self.store.claim(
-                            acc.id, tid, day, max_attempts, min_retry_seconds=retry_gap
+                            acc.id, tid, day, max_attempts,
+                            min_retry_seconds=retry_gap, force=force,
                         )
                     except Exception:  # noqa: BLE001
                         log.exception("状态占位失败，跳过目标 %s/%s", acc.id, tid)

@@ -184,8 +184,9 @@ class _SpyStore:
     def __init__(self):
         self.gaps = []
 
-    def claim(self, account_id, target_id, day, max_attempts, min_retry_seconds=0):
+    def claim(self, account_id, target_id, day, max_attempts, min_retry_seconds=0, force=False):
         self.gaps.append(min_retry_seconds)
+        self.last_force = force
         return False  # 不真的发，只关心调度传进来的间隔
 
     def get(self, *a, **kw):
@@ -213,10 +214,12 @@ def test_scheduler_passes_gap_for_timed_run_and_zero_for_force():
 
     sched.run(force=True)
     assert store.gaps == [0], "手动「立即执行」不该被失败间隔挡住"
+    assert store.last_force is True, "手动轮必须把 force 透传给 claim，否则当天已发的目标全被去重挡住（0.1.0-5 bug）"
 
     store.gaps.clear()
     sched.run(force=False)
     assert store.gaps == [20 * 60], "定时调度要按 retryGapMinutes 摊开重试"
+    assert store.last_force is False, "定时轮不能带 force，否则一天会重复发"
 
 
 # ------------------------------------------------------ 0.2.0-36 任务取消与超时
@@ -303,7 +306,7 @@ def test_scheduler_honours_should_cancel_between_targets():
             super().__init__()
             self.claims = []
 
-        def claim(self, account_id, target_id, day, max_attempts, min_retry_seconds=0):
+        def claim(self, account_id, target_id, day, max_attempts, min_retry_seconds=0, force=False):
             self.claims.append(target_id)
             self.gaps.append(min_retry_seconds)
             return False

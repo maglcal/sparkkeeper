@@ -113,6 +113,7 @@ class StateStore:
         day: str,
         max_attempts: int,
         min_retry_seconds: int = 0,
+        force: bool = False,
     ) -> bool:
         """原子占位：不存在则插入 in_flight；存在且可重试则 generation+1 占位。
 
@@ -120,6 +121,11 @@ class StateStore:
         旧实现让失败目标在到点后连续三轮一分钟内全部重试完，maxAttemptsPerDay
         形同虚设（三次机会三分钟烧光，后面全天不再尝试）。现在默认拉到
         dispatch.retryGapMinutes（20 分钟），把重试摊开到当天剩余时间里。
+
+        force：手动「立即执行」勾选"忽略时间点（当天已发也会再发一条）"时传 True。
+        绕开"当天已发/次数用尽/失败冷却"三道去重，但**不碰 in_flight**——正在
+        发送的占位必须等它收尾（或超时接管），否则两个 worker 会同时给同一好友
+        发消息。generation CAS 仍保留，并发安全不变（2026-12-08 现场 bug）。
         """
 
         def run() -> bool:
@@ -140,19 +146,21 @@ class StateStore:
                 if row is None:
                     # 并发方在同一事务里插入又回滚：本次按失败处理，下一轮再来
                     return False
-                if row["status"] in ("sent", "needs_verification"):
+                # 正在发送中的占位任何模式都不能抢：俩 worker 同时发给同一好友
+                if row["status"] == "in_flight" and int(row["age"] or 0) < IN_FLIGHT_TAKEOVER_SECONDS:
                     return False
-                if row["attempts"] >= max_attempts:
-                    return False
-                age = int(row["age"] or 0)
-                if row["status"] == "failed" and min_retry_seconds > 0:
-                    if age < min_retry_seconds:
+                if not force:
+                    if row["status"] in ("sent", "needs_verification"):
                         return False
+                    if row["attempts"] >= max_attempts:
+                        return False
+                    age = int(row["age"] or 0)
+                    if row["status"] == "failed" and min_retry_seconds > 0:
+                        if age < min_retry_seconds:
+                            return False
                 # in_flight 超过 30 分钟仍未收尾，说明进程在发送途中被杀（容器重启/
                 # 断电），没有谁会把这条记录改回来。占着不放会让该目标当天永久跳过，
                 # 所以按超时接管重试。
-                if row["status"] == "in_flight" and age < IN_FLIGHT_TAKEOVER_SECONDS:
-                    return False
                 cur = c.execute(
                     """UPDATE sends SET status='in_flight', attempts=attempts+1,
                        generation=generation+1, updated_at=datetime('now')
