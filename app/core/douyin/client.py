@@ -75,6 +75,22 @@ def _debug_shot(page, tag: str) -> None:
         log.info("已保存发送失败现场截图：%s", p.name)
     except Exception:  # noqa: BLE001
         log.exception("保存发送失败截图失败（不影响主流程）")
+    # 取证焦点：回车没送达的头号嫌疑是"焦点不在输入框"，把 activeElement
+    # 打进日志，下次失败不用再靠截图猜。
+    try:
+        ae = page.evaluate(
+            """() => {
+                const el = document.activeElement;
+                if (!el) return 'null';
+                return [el.tagName,
+                        el.getAttribute('data-e2e') || '',
+                        String(el.className || '').slice(0, 80),
+                        (el.innerText || '').slice(0, 20)].join(' | ');
+            }"""
+        )
+        log.info("失败现场 activeElement：%s", ae)
+    except Exception:  # noqa: BLE001
+        log.info("失败现场 activeElement 读取失败")
 
 # 抖音 2026-12 登录/验证墙文案（本地探针 2026-12-08 实测：点顶栏"消息"后
 # 依次弹「登录后即可查看私信消息/立即登录」→「登录双重验证…接收短信验证码/
@@ -803,6 +819,19 @@ STICKER_PANELS = (
     '[data-e2e="im-dialog"] [class*="StickerPanel"]',
 )
 
+# 发送按钮候选（2026-12-08 根因修复的兜底）：回车没送达输入框时改点
+# 发送按钮。与表情按钮同理，抖音压缩类名随版本变，按特征列多候选逐个试。
+# 现场依据：失败截图里红色发送键亮着、文字留在输入框——按钮存在且可点。
+SEND_BUTTONS = (
+    '[data-e2e="im-dialog"] [class*="MsgInput"][class*="send"]',
+    '[data-e2e="im-dialog"] [class*="sendBtn"]',
+    '[data-e2e="im-dialog"] [class*="SendBtn"]',
+    '[data-e2e="im-dialog"] button[aria-label*="发送"]',
+    '[data-e2e="im-dialog"] [role="button"][aria-label*="发送"]',
+    '[data-e2e="im-dialog"] [title*="发送"]',
+    '[data-e2e="msg-input"] [class*="send"]',
+)
+
 # Xvfb 容器里 Playwright 的真实鼠标事件会被页面吃掉（登录验证环节已实证），
 # 发送链路全部改用 DOM 事件驱动，鼠标只作兜底。
 _DOM_CLICK_JS = r"""
@@ -963,23 +992,55 @@ def send_message(page, friend_name: str, text: str) -> tuple[bool, str, str]:
     except Exception as exc:  # noqa: BLE001
         return False, "none", f"输入失败：{type(exc).__name__}"
 
-    sent = False
+    # --- 回车发送（2026-12-08 根因修复）---
+    # 旧版直接 page.keyboard.press("Enter")，它发给"当前持焦元素"——焦点被
+    # 会话里的视频卡片/新消息渲染抢走后，回车打到别处：输入框文字原地不动、
+    # 无气泡、无报错（刘垒/E 两会话 3 次全灭的现场）。三道保险：
+    #   1) box.press("Enter")：Playwright locator.press 会先把焦点拉回该
+    #      元素再按键，从源头保证回车落进输入框；
+    #   2) 回车后校验输入框清空，没清空 = 回车没送达 → 点发送按钮兜底；
+    #   3) 失败截图时 _debug_shot 附带 activeElement 取证。
+    probe = _norm(text)
     try:
-        page.keyboard.press("Enter")
-        sent = True
-        log.info("已回车发送（keyboard）")
+        box.press("Enter")
+        log.info("已回车发送（locator.press）")
     except Exception as exc:  # noqa: BLE001
-        log.info("keyboard 回车失败：%s，改用 DOM 回车", type(exc).__name__)
-    if not sent:
+        log.info("locator.press 回车失败：%s，改用 keyboard", type(exc).__name__)
         try:
-            box.evaluate(_DOM_ENTER_JS)
-        except Exception as exc:  # noqa: BLE001
-            return False, "none", f"回车发送失败：{type(exc).__name__}"
+            page.keyboard.press("Enter")
+            log.info("已回车发送（keyboard）")
+        except Exception as exc2:  # noqa: BLE001
+            log.info("keyboard 回车失败：%s，改用 DOM 回车", type(exc2).__name__)
+            try:
+                box.evaluate(_DOM_ENTER_JS)
+                log.info("已回车发送（dom）")
+            except Exception as exc3:  # noqa: BLE001
+                return False, "none", f"回车发送失败：{type(exc3).__name__}"
+
+    # 校验输入框是否清空：没清空说明回车没送达，点发送按钮兜底。
+    # 输入框文本是 contenteditable，清空后 inner_text 为空或不再含原文。
+    page.wait_for_timeout(700)
+    try:
+        residue = _norm(box.inner_text() or "")
+    except Exception:  # noqa: BLE001
+        residue = probe  # 读不到就当没清空，走兜底
+    if probe and probe in residue:
+        log.info("回车后输入框未清空，改点发送按钮兜底")
+        if _click_first_visible(page, SEND_BUTTONS):
+            page.wait_for_timeout(700)
+            try:
+                residue = _norm(box.inner_text() or "")
+            except Exception:  # noqa: BLE001
+                residue = ""
+        else:
+            log.info("发送按钮兜底失败：候选选择器都没点到")
+        if probe and probe in residue:
+            # 两条路都没清空：不直接判死——气泡回读才是终审，但先记下来。
+            log.info("发送按钮兜底后输入框仍有残留文本")
 
     # 回读：自己发出的这条文本出现了新的气泡、且无失败标记。
     # 不用气泡总数比较——DOM 只保留最近若干条，发前发后都取到上限，数量不会变。
     deadline = time.time() + SEND_WAIT_MS / 1000 + 4
-    probe = _norm(text)
     while time.time() < deadline:
         page.wait_for_timeout(600)
         items = _bubbles(page, limit=15)
