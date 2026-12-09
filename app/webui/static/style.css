@@ -414,7 +414,7 @@ input[type="checkbox"].notify-event{accent-color:var(--ice);cursor:pointer}
   padding:2px 7px;margin-top:1px;white-space:nowrap}
 .au-body{min-width:0}
 .au-t{font-size:12.5px;font-weight:600;color:#f6e7d3}
-.au-d{margin-top:1px;font-size:11.5px;line-height:1.6;color:var(--txt3);text-align:justify}
+.au-d{margin-top:1px;font-size:11.5px;line-height:1.6;color:var(--txt3);text-align:justify;white-space:pre-line}
 /* 署名引句与赞赏同一排；破折号+作者名贴在引句右下角（随引句宽度右对齐，0.2.0-37） */
 .about-foot{margin-top:16px;padding-top:12px;border-top:1px solid rgba(246,211,164,.18);
   display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}

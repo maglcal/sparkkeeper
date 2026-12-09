@@ -16,4 +16,4 @@ ctl_stop              = true
 # 只走统一网关 Unix Socket，不监听任何 TCP 端口，端口检查无对象可查，关掉。
 checkport             = false
 disable_authorization_path = false
-changelog             = 补漏：数据目录内残留的异常属主文件也会被校正；浏览器锁改为锁目录本身，不再依赖写锁文件；启动日志打印实际运行身份与目录属主
+changelog             = 关于页更新说明改为分点短句，去掉大段文字
