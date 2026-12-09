@@ -1,11 +1,18 @@
 #!/bin/bash
 
 ### This script is called before the user installs the application.
-# 只负责把持久化目录建出来（属主由容器 entrypoint 统一对齐，避免两处用不同 uid 打架）。
+# 装包脚本必然以 root 运行，先把持久化目录建好并把属主对齐到应用用户；
+# 容器入口还会再校正一次（容器内以实际 TRIM_UID 为准），这里只是兜底。
+
+APP_UID="${TRIM_UID:-1000}"
+APP_GID="${TRIM_GID:-1000}"
+case "$APP_UID" in '' | *[!0-9]*) APP_UID=1000 ;; esac
+case "$APP_GID" in '' | *[!0-9]*) APP_GID=1000 ;; esac
 
 for d in /var/apps/sparkkeeper/shares/sparkkeeper/etc \
          /var/apps/sparkkeeper/shares/sparkkeeper/data; do
-    mkdir -p "$d" 2>/dev/null || true
+    [ -d "$d" ] || mkdir -p "$d" 2>/dev/null || true
+    chown -R "$APP_UID:$APP_GID" "$d" 2>/dev/null || true
 done
 
 exit 0

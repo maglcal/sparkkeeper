@@ -30,10 +30,19 @@ for d in $DATA_DIRS; do
   [ -d "$d" ] || continue
   owner="$(stat -c '%u:%g' "$d" 2>/dev/null || echo unknown)"
   if [ "$owner" != "$RUN_UID:$RUN_GID" ]; then
-    # 顶层属主不对才递归修：Chromium profile 有几万文件，每次启动都 -R 太慢。
+    # 顶层属主不对，整棵树一起改
     chown -R "$RUN_UID:$RUN_GID" "$d" 2>/dev/null \
       || echo "[entrypoint] 修正属主失败: $d" >&2
     echo "[entrypoint] 已修正属主 $d ($owner -> $RUN_UID:$RUN_GID)"
+  else
+    # 顶层对不代表树内对：旧版本以别的 uid 跑过、或手工动过目录，都会留下
+    # 属主不一致的单个文件（例如 600 的 .browser.lock），只查顶层会漏掉它们。
+    # find 只对不一致的条目动手，比每次 chown -R 全树省事。
+    fixed="$(find "$d" \( \! -user "$RUN_UID" -o \! -group "$RUN_GID" \) \
+      -exec chown -h "$RUN_UID:$RUN_GID" {} + -print 2>/dev/null | wc -l)"
+    if [ "${fixed:-0}" -gt 0 ]; then
+      echo "[entrypoint] 修正 $d 内 $fixed 个属主异常项"
+    fi
   fi
 done
 chown "$RUN_UID:$RUN_GID" /app/var/home 2>/dev/null || true

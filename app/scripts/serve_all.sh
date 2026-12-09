@@ -7,6 +7,11 @@ cd /app
 PYTHONPATH="/app${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONPATH
 
+# 启动诊断：出权限问题时，日志里要能一眼看到容器实际身份与数据目录属主。
+PROFILE_ROOT="${SPARKFLOW_PROFILE_ROOT:-/app/var/douyin}"
+echo "[serve_all] uid=$(id -u):$(id -g) profile_root=$PROFILE_ROOT"
+ls -ldn "$PROFILE_ROOT" 2>/dev/null || echo "[serve_all] profile_root 不存在，稍后创建"
+
 # 抖音私信必须"有头"浏览器：无头模式下安全 SDK 会识别环境，二维码不下发。
 # 容器里没有物理显示，先用 Xvfb 开一块虚拟屏。
 # 判定不能只看 DISPLAY，也不能只看 socket 文件：docker restart 会保留可写层，

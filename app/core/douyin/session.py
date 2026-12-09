@@ -193,10 +193,14 @@ def _open_obscura_browser(
         _BROWSER_SLOTS.release()
 
 
-def _profile_lock_path(account_id: str) -> Path:
-    """跨进程文件锁的位置：profile 目录内（持久卷），cron 与 Web 两进程共用。"""
-    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in account_id)
-    p = Path(DEFAULT_PROFILE_ROOT) / safe
+def _profile_lock_target(account_id: str) -> Path:
+    """跨进程锁的目标：profile 目录本身。
+
+    以前锁的是目录里的 .browser.lock 文件。飞牛的持久化目录由平台以 root 建，
+    容器内普通用户没有写权限时，创建这个文件直接 EACCES，整个账号读不出来。
+    改成对目录 fd 加 flock：flock 不需要写权限，也不会留下残留文件。
+    """
+    p = profile_path(account_id)
     try:
         p.mkdir(parents=True, exist_ok=True)
         _harden_dir(p)
@@ -207,7 +211,12 @@ def _profile_lock_path(account_id: str) -> Path:
             f"账号数据目录不可写：{p}（权限不足）。请重启应用让容器重新对齐目录属主；"
             "仍失败说明宿主目录被改成了其他属主，需在 NAS 上把该目录的属主改回应用用户。"
         ) from exc
-    return p / ".browser.lock"
+    if not os.access(p, os.W_OK):
+        raise RuntimeError(
+            f"账号数据目录不可写：{p}（目录存在但当前用户没有写权限）。"
+            "请重启应用让容器重新对齐目录属主。"
+        )
+    return p
 
 
 @contextmanager
@@ -239,14 +248,14 @@ def account_lock(account_id: str, *, wait: float | None = None):
     if not local_lock.acquire(timeout=timeout):
         raise RuntimeError(f"账号 {account_id} 的浏览器忙了 {timeout:.0f} 秒还没释放")
     try:
-        lock_path = _profile_lock_path(account_id)
+        lock_target = _profile_lock_target(account_id)
         try:
-            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            # 目录用只读 fd 打开即可：flock 作用于 inode，不要求写权限。
+            fd = os.open(str(lock_target), os.O_RDONLY)
         except PermissionError as exc:
-            # 目录可写但锁文件本身属主不对（旧版本以 root 跑过会留下 600 的锁文件）
             raise RuntimeError(
-                f"无法写入浏览器锁文件：{lock_path}（权限不足）。"
-                "请重启应用让容器重新对齐文件属主。"
+                f"无法锁定账号数据目录：{lock_target}（权限不足）。"
+                "请重启应用让容器重新对齐目录属主。"
             ) from exc
         deadline = time.monotonic() + timeout
         try:

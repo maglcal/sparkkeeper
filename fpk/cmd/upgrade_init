@@ -1,11 +1,17 @@
 #!/bin/bash
 
 ### This script is called before the user upgrades the application.
-# 升级不重建目录，属主统一交给容器 entrypoint 处理。
+# 升级不动数据内容，但要把属主重新对齐（旧版本可能以别的 uid 写过文件）。
+
+APP_UID="${TRIM_UID:-1000}"
+APP_GID="${TRIM_GID:-1000}"
+case "$APP_UID" in '' | *[!0-9]*) APP_UID=1000 ;; esac
+case "$APP_GID" in '' | *[!0-9]*) APP_GID=1000 ;; esac
 
 for d in /var/apps/sparkkeeper/shares/sparkkeeper/etc \
          /var/apps/sparkkeeper/shares/sparkkeeper/data; do
     [ -d "$d" ] || mkdir -p "$d" 2>/dev/null || true
+    chown -R "$APP_UID:$APP_GID" "$d" 2>/dev/null || true
 done
 
 exit 0

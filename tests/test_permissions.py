@@ -31,6 +31,12 @@ class TestEntrypointAlignsOwnership(unittest.TestCase):
         self.assertIn("--reuid", self.script)
         self.assertIn("--regid", self.script)
 
+    def test_fixes_owner_inside_tree_even_when_top_is_right(self):
+        """顶层属主正确不代表树内正确：残留的 600 锁文件会让读写全挂。"""
+        self.assertIn("find ", self.script)
+        self.assertIn("chown -h", self.script)
+        self.assertIn("-user", self.script)
+
     def test_covers_every_mounted_data_dir(self):
         for d in ("/app/etc", "/app/var", "/var/apps/sparkkeeper/target"):
             self.assertIn(d, self.script)
@@ -71,10 +77,31 @@ class TestPermissionErrorBecomesReadable(unittest.TestCase):
 
         with patch.object(Path, "mkdir", side_effect=PermissionError("denied")):
             with self.assertRaises(RuntimeError) as ctx:
-                session._profile_lock_path("douyin-test")
+                session._profile_lock_target("douyin-test")
         msg = str(ctx.exception)
         self.assertIn("不可写", msg)
         self.assertNotIn("Errno", msg)
+
+    def test_existing_dir_without_write_access_is_reported(self):
+        """目录已存在但不可写时，mkdir 不报错，必须自己检测出来。"""
+        from core.douyin import session
+
+        # mkdir 打成空操作，避免在测试机上真的建出 /app/var 目录
+        with patch.object(Path, "mkdir", return_value=None), \
+                patch.object(session.os, "access", return_value=False):
+            with self.assertRaises(RuntimeError) as ctx:
+                session._profile_lock_target("douyin-test")
+        self.assertIn("没有写权限", str(ctx.exception))
+
+    def test_lock_uses_directory_not_lock_file(self):
+        """锁落在目录 fd 上：目录不可写也能 flock，且不留 .browser.lock。"""
+        import inspect
+
+        from core.douyin import session
+
+        src = inspect.getsource(session.account_lock)
+        self.assertIn("O_RDONLY", src)
+        self.assertNotIn("browser.lock", src)
 
     def test_error_labels_are_human_readable(self):
         from webui.app import _error_label
