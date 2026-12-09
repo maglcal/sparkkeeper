@@ -1,7 +1,7 @@
 services:
   sparkkeeper:
     # 飞牛不现场构建镜像，此处必须是已推送到公共仓库的真实引用
-    image: crpi-jrlxnpgdofwh5fht.cn-chengdu.personal.cr.aliyuncs.com/maglcal/sparkkeeper:v0.1.1-dev1
+    image: crpi-jrlxnpgdofwh5fht.cn-chengdu.personal.cr.aliyuncs.com/maglcal/sparkkeeper:v0.1.2-b20261209165702
     container_name: sparkkeeper
     restart: unless-stopped
     # 使用飞牛包用户身份，确保能在 target 目录创建网关 Unix Socket。
