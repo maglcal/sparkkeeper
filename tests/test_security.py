@@ -123,6 +123,45 @@ def test_gateway_admin_can_use_prefixed_api(env, monkeypatch):
         assert c.get("/app/sparkkeeper/static/app.js", headers=headers).status_code == 200
 
 
+def test_gateway_allows_write_when_gateway_rewrites_host(env, monkeypatch):
+    """飞牛网关转发到 Unix Socket 会改写 Host，Origin 仍是用户真实地址。
+
+    这种情况下 Origin 与 Host 天然不一致，不能判成跨站——否则保存设置、
+    加入续火对象、启动执行这些写操作全部 403（0.1.2 实测踩到）。
+    """
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("SPARKFLOW_GATEWAY_MODE", "1")
+    headers = {
+        "X-Trim-Userid": "1000",
+        "X-Trim-Username": "admin",
+        "X-Trim-Isadmin": "true",
+        "Origin": "http://nas.example.com:5666",
+        "Host": "127.0.0.1:8787",
+        "Sec-Fetch-Site": "same-origin",
+    }
+    with TestClient(app) as c:
+        r = c.post("/app/sparkkeeper/api/accounts", headers=headers, json={"label": "网关写"})
+        assert r.status_code == 200, r.text
+
+
+def test_gateway_rejects_cross_site_write(env, monkeypatch):
+    """网关模式仍要挡真跨站：浏览器外站 POST 带 Sec-Fetch-Site: cross-site。"""
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("SPARKFLOW_GATEWAY_MODE", "1")
+    headers = {
+        "X-Trim-Userid": "1000",
+        "X-Trim-Username": "admin",
+        "X-Trim-Isadmin": "true",
+        "Origin": "https://evil.example",
+        "Sec-Fetch-Site": "cross-site",
+    }
+    with TestClient(app) as c:
+        r = c.post("/app/sparkkeeper/api/accounts", headers=headers, json={"label": "csrf"})
+        assert r.status_code == 403
+
+
 def test_gateway_rejects_non_admin_and_missing_identity(env, monkeypatch):
     from fastapi.testclient import TestClient
 

@@ -273,8 +273,17 @@ def _same_origin(request: Request) -> bool:
 
     浏览器跨站 POST（含 form / text/plain 这类"简单请求"）一定带 Origin，
     与 Host 不符就是 CSRF；没有 Origin 的（curl、同源导航）退一步看 Sec-Fetch-Site。
+
+    网关模式下不能拿 Origin 比 Host：飞牛网关把请求转发到 Unix Socket 时会把
+    Host 改写成内部地址（只保证注入 X-Trim-* 身份头），浏览器发来的 Origin
+    仍是用户真实访问地址，两边永远对不上，写操作会被全部误判成跨站。
+    这时改用浏览器自带的 Sec-Fetch-Site —— 跨站 POST 必定是 cross-site，
+    同源导航 / iframe / 无该头的老客户端一律放行。
     """
     headers = getattr(request, "headers", None) or {}
+    site = (headers.get("sec-fetch-site") or "").lower()
+    if _gateway_mode():
+        return site != "cross-site"
     origin = headers.get("origin")
     if origin:
         if origin == "null":  # 沙箱 iframe / file:// 页面
@@ -284,7 +293,6 @@ def _same_origin(request: Request) -> bool:
         except ValueError:
             return False
         return bool(host) and host == (headers.get("host", "") or "").lower()
-    site = (headers.get("sec-fetch-site") or "").lower()
     return site in ("", "same-origin", "none")
 
 
