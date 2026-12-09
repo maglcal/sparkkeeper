@@ -170,7 +170,7 @@ if [ "$FROM" -le 2 ]; then
   remote_bg build "docker build --provenance=false --sbom=false --platform linux/amd64 -t $TAG $REMOTE_DIR"
   wait_done build 1200
   info "校验镜像内版本与依赖"
-  rsh "docker run --rm --entrypoint sh $TAG -c 'cat /app/VERSION; python -c \"import fastapi,pydantic,playwright,uvicorn;print(fastapi.__version__,pydantic.VERSION,uvicorn.__version__)\"'" | tail -3
+  rsh "docker run --rm --entrypoint sh $TAG -c 'cat /app/VERSION; grep -q SPARKFLOW_GATEWAY_MODE /app/webui/app.py && echo AUTH_GATEWAY_OK; python -c \"import fastapi,pydantic,playwright,uvicorn;print(fastapi.__version__,pydantic.VERSION,uvicorn.__version__)\"'" | tail -4
 fi
 
 # ---------------------------------------------------------------- 4. 推送镜像

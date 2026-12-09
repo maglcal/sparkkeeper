@@ -106,9 +106,10 @@ docker compose logs -f
 ```
 
 - 镜像：`maglcal/sparkkeeper:v0.1.0`（`latest` 跟随最新正式版）
-- 首次启动后浏览器打开 `http://<主机IP>:8787`，进「账号管理」新建账号并扫码登录，再到「续火花设置」定时间与对象
+- 先在 `.env` 设置高强度的 `SPARKFLOW_UI_TOKEN`，再启动；首次打开 `http://<主机IP>:8787/?token=你的令牌`，进「账号管理」新建账号并扫码登录，再到「续火花设置」定时间与对象
 - 想自己构建：仓库自带 `Dockerfile`，`docker compose build` 即可（依赖已用带 sha256 的 `requirements.lock` 锁定）
-- 默认只监听 `127.0.0.1:8787`；要远程访问，设 `SPARKFLOW_UI_TOKEN` 并把 compose 里的 `SPARKFLOW_BIND_ADDRESS` 改为 `0.0.0.0`（或挂反向代理）。设了令牌后首次用 `http://<地址>:8787/?token=你的令牌` 进入
+- 默认只监听 `127.0.0.1:8787`；要远程访问，把 compose 里的 `SPARKFLOW_BIND_ADDRESS` 改为 `0.0.0.0`（或挂反向代理）。`SPARKFLOW_UI_TOKEN` 为必填，未配置时服务拒绝所有请求
+- 飞牛 fpk 形态不发布 TCP 端口：桌面入口接入统一网关，由飞牛校验登录态，应用仅允许管理员通过 Unix Socket 访问
 
 ### 出包与维护
 

@@ -1,9 +1,11 @@
 services:
   sparkkeeper:
     # 飞牛不现场构建镜像，此处必须是已推送到公共仓库的真实引用
-    image: crpi-jrlxnpgdofwh5fht.cn-chengdu.personal.cr.aliyuncs.com/maglcal/sparkkeeper:v0.1.1-b20261208175605
+    image: crpi-jrlxnpgdofwh5fht.cn-chengdu.personal.cr.aliyuncs.com/maglcal/sparkkeeper:v0.1.1-dev1
     container_name: sparkkeeper
     restart: unless-stopped
+    # 使用飞牛包用户身份，确保能在 target 目录创建网关 Unix Socket。
+    user: "${TRIM_UID:-1000}:${TRIM_GID:-1000}"
     # 4G 小主机保护：没有硬上限时浏览器峰值会拖死整个系统（现场已复现卡死）。
     # 实测抓取/发送峰值约 1GB，登录验证略高；限到 1.5G 后最坏情况只是容器内
     # Chromium 被回收、本轮任务失败重试，宿主机不再被拖死。memswap 与 limit
@@ -18,7 +20,10 @@ services:
     shm_size: 256mb
     environment:
       TZ: ${TZ:-Asia/Shanghai}
-      SPARKFLOW_UI_TOKEN: ${SPARKFLOW_UI_TOKEN:-}
+      # 只监听飞牛统一网关的 Unix Socket，不发布任何 TCP 端口。
+      SPARKFLOW_GATEWAY_MODE: "1"
+      SPARKFLOW_GATEWAY_PREFIX: /app/sparkkeeper
+      SPARKFLOW_GATEWAY_SOCKET: /var/apps/sparkkeeper/target/app.sock
       SPARKFLOW_CONFIG_DIR: /app/etc
       SPARKFLOW_STATE_FILE: /app/var/state.db
       SPARKFLOW_LOG_DIR: /app/var/logs
@@ -32,11 +37,9 @@ services:
       SPARKFLOW_NOTIFY_WEBHOOK_URL: ${SPARKFLOW_NOTIFY_WEBHOOK_URL:-}
       SPARKFLOW_BARK_BASE_URL: ${SPARKFLOW_BARK_BASE_URL:-}
       SPARKFLOW_BARK_DEVICE_KEY: ${SPARKFLOW_BARK_DEVICE_KEY:-}
-    ports:
-      # 宿主机端口由 manifest.service_port（= 安装向导里的 wizard_port）决定，
-      # 系统以 TRIM_SERVICE_PORT 注入；容器内固定监听 8787 不变。
-      - "${TRIM_SERVICE_PORT:-8787}:8787"
     volumes:
+      # 统一网关要求 Socket 位于应用 target 目录；只挂载目录，不暴露 TCP。
+      - ${TRIM_APPDEST}:/var/apps/sparkkeeper/target
       # 飞牛 data-share 托管的持久化目录，升级不丢配置与状态
       - /var/apps/sparkkeeper/shares/sparkkeeper/etc:/app/etc
       - /var/apps/sparkkeeper/shares/sparkkeeper/data:/app/var

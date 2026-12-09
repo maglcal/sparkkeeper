@@ -56,6 +56,15 @@ else
   echo "镜像引用：$(grep -E '^[[:space:]]*image:[[:space:]]*' "$COMPOSE" | head -1 | sed -E 's/.*image:[[:space:]]*//')"
 fi
 
+# --- 安全接线：审核硬要求，禁止回退到公网 TCP + 私网即信任 ---
+if grep -qE '^[[:space:]]*ports[[:space:]]*:' "$COMPOSE"; then
+  echo "ERROR: 不允许发布 TCP 端口；飞牛包必须只通过统一网关 Unix Socket 访问" >&2
+  exit 1
+fi
+grep -q 'SPARKFLOW_GATEWAY_MODE: "1"' "$COMPOSE" || { echo "ERROR: 缺少网关模式" >&2; exit 1; }
+grep -q 'gatewaySocket' "$FPK_DIR/app/ui/config" || { echo "ERROR: 桌面入口未接入统一网关" >&2; exit 1; }
+echo "安全接线校验：无 TCP 端口，统一网关与管理员入口已配置"
+
 # --- 版本：只在显式传入时改 manifest ---
 if [ -n "$VERSION" ]; then
   sed -i "s/^version *=.*/version               = ${VERSION}/" "$MANIFEST"

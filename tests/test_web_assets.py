@@ -21,17 +21,17 @@ class TestFavicon(unittest.TestCase):
     def test_index_references_icons(self):
         html = (STATIC / "index.html").read_text(encoding="utf-8")
         for name in ("favicon.ico", "favicon.png", "apple-touch-icon.png"):
-            self.assertIn(f"/static/{name}", html)
+            self.assertIn(f"static/{name}", html)
         self.assertRegex(html, r'<link[^>]+rel="icon"')
         # 移动端地址栏配色跟沙漠底图同色系，别退回默认白
         self.assertRegex(html, r'<meta[^>]+name="theme-color"[^>]+content="#[0-9a-fA-F]{6}"')
 
     def test_referenced_icons_all_exist(self):
         html = (STATIC / "index.html").read_text(encoding="utf-8")
-        refs = re.findall(r'href="(/static/[^"]+)"', html)
+        refs = re.findall(r'href="(static/[^"]+)"', html)
         self.assertTrue(refs)
         for ref in refs:
-            self.assertTrue((STATIC / ref.split("/static/", 1)[1]).is_file(), ref)
+            self.assertTrue((STATIC / ref.split("static/", 1)[1]).is_file(), ref)
 
 
 if __name__ == "__main__":

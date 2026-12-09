@@ -5,7 +5,8 @@
 #   docker compose build          # 或本地构建（首次较慢，需拉 Chromium 基础层）
 #   docker compose logs -f        # 看日志
 #
-# 启动后浏览器打开 http://<主机IP>:8787 （默认无密码，仅监听本机时用 127.0.0.1）
+# 启动后浏览器打开 http://<主机IP>:8787/?token=<SPARKFLOW_UI_TOKEN>
+# 必须设置高强度 SPARKFLOW_UI_TOKEN；未设置时服务拒绝所有请求。
 # 首次进入「账号管理」新建账号并扫码登录，之后在「续火花设置」里定时间与对象。
 services:
   sparkkeeper:
@@ -22,8 +23,8 @@ services:
     shm_size: 256mb
     environment:
       TZ: ${TZ:-Asia/Shanghai}
-      # 控制台访问令牌：留空 = 无密码（仅建议绑 127.0.0.1 时留空）
-      SPARKFLOW_UI_TOKEN: ${SPARKFLOW_UI_TOKEN:-}
+      # 必填：独立部署没有默认密码，留空或缺失会导致 Compose 拒绝启动。
+      SPARKFLOW_UI_TOKEN: ${SPARKFLOW_UI_TOKEN:?请设置 SPARKFLOW_UI_TOKEN}
       SPARKFLOW_CONFIG_DIR: /app/etc
       SPARKFLOW_STATE_FILE: /app/var/state.db
       SPARKFLOW_LOG_DIR: /app/var/logs
@@ -36,7 +37,7 @@ services:
       SPARKFLOW_BARK_BASE_URL: ${SPARKFLOW_BARK_BASE_URL:-}
       SPARKFLOW_BARK_DEVICE_KEY: ${SPARKFLOW_BARK_DEVICE_KEY:-}
     ports:
-      # 对外暴露就把 127.0.0.1 改成 0.0.0.0，并强烈建议设置 SPARKFLOW_UI_TOKEN
+      # 默认只监听本机；确需局域网访问时改成 0.0.0.0，但必须保留强令牌。
       - "${SPARKFLOW_BIND_ADDRESS:-127.0.0.1}:8787:8787"
     volumes:
       - ./etc:/app/etc          # 配置

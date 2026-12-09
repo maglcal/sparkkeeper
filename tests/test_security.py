@@ -95,6 +95,46 @@ def test_write_rejected_without_token(client):
     assert r.status_code == 401
 
 
+def test_missing_token_fails_closed_even_for_private_client(env, monkeypatch):
+    """公网端口映射后来源也会变成私网，IP 不能作为鉴权依据。"""
+    from fastapi.testclient import TestClient
+
+    monkeypatch.delenv("SPARKFLOW_UI_TOKEN")
+    with TestClient(app) as c:
+        assert c.get("/api/status").status_code == 401
+        assert c.post("/api/accounts", json={"label": "匿名账号"}).status_code == 401
+        assert c.get("/static/app.js").status_code == 401
+
+
+def test_gateway_admin_can_use_prefixed_api(env, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("SPARKFLOW_GATEWAY_MODE", "1")
+    headers = {
+        "X-Trim-Userid": "1000",
+        "X-Trim-Username": "admin",
+        "X-Trim-Isadmin": "true",
+        "Origin": "http://testserver",
+    }
+    with TestClient(app) as c:
+        r = c.post("/app/sparkkeeper/api/accounts", headers=headers, json={"label": "网关账号"})
+        assert r.status_code == 200, r.text
+        assert c.get("/app/sparkkeeper/api/status", headers=headers).status_code == 200
+        assert c.get("/app/sparkkeeper/static/app.js", headers=headers).status_code == 200
+
+
+def test_gateway_rejects_non_admin_and_missing_identity(env, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("SPARKFLOW_GATEWAY_MODE", "1")
+    with TestClient(app) as c:
+        assert c.get("/app/sparkkeeper/api/status").status_code == 401
+        r = c.get("/app/sparkkeeper/api/status", headers={
+            "X-Trim-Userid": "1001", "X-Trim-Username": "user", "X-Trim-Isadmin": "false",
+        })
+        assert r.status_code == 401
+
+
 # ---------------------------------------------------------------- 令牌模式（cookie）
 def test_token_bootstrap_sets_cookie_and_redirects(client):
     r = client.get(f"/?token={TOKEN}", follow_redirects=False)

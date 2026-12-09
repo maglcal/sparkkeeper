@@ -13,8 +13,8 @@ class _FakeClient:
 
 
 class _FakeRequest:
-    """_guard 检查 request.client.host；内网回环默认放行。"""
-    client = _FakeClient()
+    method = "GET"
+    headers = {"authorization": "Bearer logs-test"}
 
 
 class TestHumanizeLog(unittest.TestCase):
@@ -65,6 +65,14 @@ class TestHumanizeLog(unittest.TestCase):
 
 
 class TestLogsEndpoint(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.dict(os.environ, {
+            "SPARKFLOW_UI_TOKEN": "logs-test",
+            "SPARKFLOW_GATEWAY_MODE": "0",
+        })
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_reads_tail_and_filters(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "sparkflow.log"

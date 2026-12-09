@@ -1,13 +1,13 @@
 """FastAPI 控制台：状态、配置只读视图、历史、手动触发。
 
 鉴权分两种模式：
-1. 默认（未设 SPARKFLOW_UI_TOKEN）：只信任内网来源。容器发布端口后请求经
-   docker 网关进来，来源是 172.17.0.1 这类内网地址而不是 127.0.0.1，只放行
-   回环会让控制台整站 401（飞牛上装包后就是这个表现）。
-2. 安全模式（设了 SPARKFLOW_UI_TOKEN）：Bearer 头或登录 cookie 二选一。
+1. 飞牛统一网关模式（SPARKFLOW_GATEWAY_MODE=1）：只接受网关注入的
+   X-Trim-Userid / X-Trim-Isadmin / X-Trim-Username，且仅管理员可用。
+   该模式只监听 Unix Socket，不发布 TCP 端口，客户端无法伪造网关头。
+2. 独立部署模式：必须设置 SPARKFLOW_UI_TOKEN，支持 Bearer 或登录 cookie。
+   不再把私网 IP 当作身份凭证；未配置令牌时所有请求一律拒绝。
    浏览器首次带 ?token=xxx 打开首页会换到一个 HttpOnly cookie（SameSite=Lax），
    之后页面里的接口与二维码图片都靠 cookie 自动带上；脚本/curl 用 Authorization。
-   旧版只认 Bearer，而前端从不发这个头 —— 一开安全模式全站 401，等于开关一开就废。
 
 另外，所有写操作都要求同源：浏览器跨站发起的 POST 一定带 Origin，与 Host 不符
 即 403。这一条与"内网即信任"无关 —— 局域网里任何网页都能往 NAS 的 8787 端口发
@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import ipaddress
 import json
 import os
 import re
@@ -234,32 +233,6 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(BASE, "static")
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
-# 未配置 token 时信任的来源：回环 + 私网 + 容器网桥 + IPv6 本地
-TRUSTED_NETS = (
-    ipaddress.ip_network("127.0.0.0/8"),
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("169.254.0.0/16"),
-    ipaddress.ip_network("::1/128"),
-    ipaddress.ip_network("fc00::/7"),
-    ipaddress.ip_network("fe80::/10"),
-)
-
-
-def _trusted_host(host: str | None) -> bool:
-    if not host:
-        return False
-    # 兼容 IPv4-mapped IPv6，如 ::ffff:172.17.0.1
-    if host.startswith("::ffff:"):
-        host = host[7:]
-    try:
-        addr = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return any(addr in net for net in TRUSTED_NETS)
-
-
 AUTH_COOKIE = "sparkflow_auth"
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
@@ -273,11 +246,21 @@ def _cookie_token(token: str) -> str:
     return hmac.new(token.encode("utf-8"), b"sparkflow-ui-v1", hashlib.sha256).hexdigest()
 
 
+def _gateway_mode() -> bool:
+    return os.getenv("SPARKFLOW_GATEWAY_MODE", "").strip() == "1"
+
+
 def _authorized(request: Request) -> bool:
+    if _gateway_mode():
+        # 这些头只由飞牛网关注入。网关模式不监听 TCP，外部无法直接伪造。
+        uid = request.headers.get("x-trim-userid", "").strip()
+        username = request.headers.get("x-trim-username", "").strip()
+        is_admin = request.headers.get("x-trim-isadmin", "").strip().lower()
+        return bool(uid) and bool(username) and is_admin == "true"
     token = _ui_token()
     if not token:
-        # 想从公网访问就必须设 token，否则就该挂到反向代理/内网里
-        return request.client is not None and _trusted_host(request.client.host)
+        # 独立部署没有默认凭据：未配置令牌时拒绝所有来源，包括回环和私网。
+        return False
     auth = request.headers.get("authorization", "")
     if auth and hmac.compare_digest(auth, f"Bearer {token}"):
         return True
@@ -323,6 +306,34 @@ code{background:rgba(255,255,255,.08);padding:2px 6px;border-radius:5px}</style>
 <p>这个控制台开启了访问令牌。请在地址后面加上 <code>?token=你的令牌</code> 打开一次，
 浏览器会记住它；之后正常访问即可。</p>
 <p style="opacity:.6">令牌通过环境变量 <code>SPARKFLOW_UI_TOKEN</code> 设置。</p></div></html>"""
+
+
+@app.middleware("http")
+async def access_control(request: Request, call_next):
+    """全站鉴权，覆盖静态文件与未来新增路由；网关模式同时处理路径前缀。"""
+    path = request.url.path
+    if _gateway_mode():
+        prefix = os.getenv("SPARKFLOW_GATEWAY_PREFIX", "/app/sparkkeeper").rstrip("/")
+        if path == prefix:
+            return RedirectResponse(url=prefix + "/", status_code=308)
+        if path.startswith(prefix + "/"):
+            request.scope["path"] = path[len(prefix):] or "/"
+            request.scope["raw_path"] = request.scope["path"].encode("utf-8")
+        else:
+            return JSONResponse(status_code=404, content={"detail": "未找到"})
+    elif path == "/":
+        # 只允许首页用一次性令牌换 cookie；其他路径必须已经通过鉴权。
+        given = request.query_params.get("token", "").strip()
+        token = _ui_token()
+        if token and given and hmac.compare_digest(given, token):
+            return await call_next(request)
+    if not _authorized(request):
+        if not _gateway_mode() and path == "/":
+            return HTMLResponse(_LOGIN_PAGE, status_code=401)
+        return JSONResponse(status_code=401, content={"detail": "未授权"})
+    if request.method not in SAFE_METHODS and not _same_origin(request):
+        return JSONResponse(status_code=403, content={"detail": "拒绝跨站请求"})
+    return await call_next(request)
 
 
 @app.get("/")
@@ -1318,4 +1329,13 @@ async def douyin_send(request: Request):
 def run_web_app(host: str = "0.0.0.0", port: int = 8787) -> None:
     import uvicorn
 
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    if _gateway_mode():
+        socket_path = os.getenv("SPARKFLOW_GATEWAY_SOCKET", "").strip()
+        if not socket_path:
+            raise RuntimeError("网关模式必须设置 SPARKFLOW_GATEWAY_SOCKET")
+        os.makedirs(os.path.dirname(socket_path), exist_ok=True)
+        if os.path.exists(socket_path):
+            os.unlink(socket_path)
+        uvicorn.run(app, uds=socket_path, log_level="info")
+    else:
+        uvicorn.run(app, host=host, port=port, log_level="info")

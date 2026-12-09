@@ -3,10 +3,11 @@
         "sparkkeeper.Application": {
             "title": "火花管家",
             "icon": "images/icon_{0}.png",
-            "type": "url",
-            "protocol": "http",
-            "port": "${wizard_port}",
-            "url": "/",
+            "type": "iframe",
+            "protocol": "",
+            "gatewayPrefix": "/app/sparkkeeper",
+            "gatewaySocket": "app.sock",
+            "url": "/app/sparkkeeper",
             "allUsers": false
         }
     }

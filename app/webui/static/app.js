@@ -1,4 +1,6 @@
 const $ = (s) => document.querySelector(s);
+// 同时兼容独立端口（/）与飞牛统一网关（/app/sparkkeeper/）。
+const APP_BASE = new URL('../', document.currentScript.src).href;
 
 const state = {
   accounts: [],
@@ -16,7 +18,7 @@ const state = {
 };
 
 async function api(path, opts = {}) {
-  const res = await fetch(path, {
+  const res = await fetch(new URL(path.replace(/^\//, ''), APP_BASE), {
     headers: { 'Content-Type': 'application/json' },
     ...opts,
   });
@@ -899,7 +901,7 @@ function openReward(sup) {
   $('#rewardTitle').textContent = sup.title || '赞赏作者';
   $('#rewardText').textContent = sup.text || '';
   $('#rewardHint').textContent = sup.hint || '';
-  $('#rewardImg').src = sup.image || '/static/reward.png';
+  $('#rewardImg').src = new URL('static/reward.png', APP_BASE).href;
   m.classList.remove('hidden');
 }
 

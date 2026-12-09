@@ -8,6 +8,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
+
 from webui.app import _streak_jobs, app, douyin_streaks_last
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,8 +22,14 @@ class _FakeClient:
 
 
 class _FakeRequest:
-    """_guard 只看 request.client.host；回环默认放行。"""
-    client = _FakeClient()
+    method = "GET"
+    headers = {"authorization": "Bearer overview-test"}
+
+
+@pytest.fixture(autouse=True)
+def auth_env(monkeypatch):
+    monkeypatch.setenv("SPARKFLOW_UI_TOKEN", "overview-test")
+    monkeypatch.delenv("SPARKFLOW_GATEWAY_MODE", raising=False)
 
 
 def _save_body() -> str:
