@@ -16,4 +16,4 @@ ctl_stop              = true
 # 只走统一网关 Unix Socket，不监听任何 TCP 端口，端口检查无对象可查，关掉。
 checkport             = false
 disable_authorization_path = false
-changelog             = 关于页更新说明改为分点短句，去掉大段文字
+changelog             = 最近记录排版修正：账号与好友显示名称不再显示内部 ID，状态证据改中文，列不再被断成两行；修正宽屏下主内容被左侧导航遮挡

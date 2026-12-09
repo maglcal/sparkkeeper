@@ -113,7 +113,17 @@ svg{width:1em;height:1em;display:inline-block;vertical-align:-.14em;fill:none;st
 /* -------------------------------------------------- 主内容 */
 main{max-width:1040px;margin:0 auto;padding:30px 26px 80px;display:grid;gap:16px}
 /* 桌面端给侧边栏留位 */
-@media(min-width:900px){main{margin-left:calc(var(--nav-w) + (100vw - var(--nav-w))/2 - 520px)}}
+/* 宽屏：主内容让开固定侧栏后再居中。
+   旧公式 margin-left = nav-w + (100vw-nav-w)/2 - 520，在 900~1250px 之间算出的
+   左边距小于侧栏宽度（例如 1060px 时只有 117px < 214px），主内容直接被侧栏盖住，
+   表格最左的「账号」列整列看不见。改成先固定让位，再在剩余宽度里居中。 */
+@media(min-width:900px){
+  main{
+    margin-left:var(--nav-w);max-width:none;
+    padding-left:max(26px,calc((100vw - var(--nav-w) - 1040px)/2));
+    padding-right:max(26px,calc((100vw - var(--nav-w) - 1040px)/2));
+  }
+}
 .status-line{font-size:13px;color:var(--txt2);padding:13px 18px}
 .status-line b{color:var(--ice);font-weight:600}
 
@@ -199,6 +209,16 @@ th{color:var(--txt3);font-weight:500;font-size:12px}
 #streakTable th:nth-child(3),#streakTable td:nth-child(3),
 #streakTable th:nth-child(4),#streakTable td:nth-child(4){white-space:nowrap}
 #streakTable td:nth-child(3){font-variant-numeric:tabular-nums}
+/* 最近记录：账号/好友/日期/状态/证据都是短标识，默认换行会被连字符劈成两行
+   （douyin- / aff1b259、2026-12- / 09），行高不齐、右侧列跟着错位。
+   这几列一律单行，只有「详情」允许换行；宽度不够时卡片整体横向滚动，不挤字。 */
+#history th,#history td{white-space:nowrap}
+#history .h-day{font-variant-numeric:tabular-nums}
+#history .h-acc,#history .h-tgt{max-width:190px;overflow:hidden;text-overflow:ellipsis}
+#history .h-detail{white-space:normal;min-width:200px;line-height:1.55}
+/* min-width:0 必给：卡片是 flex/grid 子项，默认 min-width:auto 会被 nowrap 表格
+   撑开，整张表溢出到视口外，左侧「账号」列直接被推出屏幕。 */
+#historyCard{overflow-x:auto;min-width:0}
 tbody tr:last-child td{border-bottom:0}
 tbody tr:hover td{background:rgba(255,255,255,.025)}
 /* JS 依赖：.empty 空态文案 */

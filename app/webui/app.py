@@ -901,7 +901,24 @@ def test_notification(request: Request):
 @app.get("/api/history")
 def history(request: Request, day: str | None = None, limit: int = 50):
     _guard(request)
-    return StateStore().history(day=day, limit=max(1, min(limit, 200)))
+    rows = StateStore().history(day=day, limit=max(1, min(limit, 200)))
+    # 界面要显示账号名和好友名，不是内部 ID（douyin-aff1b259 这种对用户毫无意义，
+    # 而且长 ID 会把表格列撑爆、被浏览器按连字符断成两行）。配置里查不到的
+    # （账号已删除、好友已移除）回退成 ID，历史记录仍然可读。
+    from core.config import accounts as _cfg_accounts
+    from core.config import targets as _cfg_targets
+    try:
+        data = load_config()
+        acc_labels = {a.id: a.label for a in _cfg_accounts(data)}
+        tgt_labels = {tid: t.label for tid, t in _cfg_targets(data).items()}
+    except Exception:  # noqa: BLE001 配置坏了不该让历史整块打不开
+        acc_labels, tgt_labels = {}, {}
+    for r in rows:
+        aid = r.get("account_id") or ""
+        tid = r.get("target_id") or ""
+        r["account_label"] = acc_labels.get(aid) or aid
+        r["target_label"] = tgt_labels.get(tid) or tid
+    return rows
 
 
 # ---------------------------------------------------------------- 运行日志（前台可读）

@@ -879,12 +879,32 @@ $('#run').addEventListener('click', async () => {
   }
 });
 
+// 状态/证据是内部标识，直接显示 sent、page_echo 用户看不懂。
+const HIST_STATUS = { sent: '已发送', failed: '失败', needs_verification: '待核验', in_flight: '发送中' };
+const HIST_EVIDENCE = {
+  page_echo: '页面回显', server_confirmed: '服务端确认', receipt_only: '仅回执', none: '无回执',
+};
+
 async function loadHistory() {
   try {
     const rows = await api('/api/history?limit=50');
     const body = $('#history tbody');
     body.innerHTML = rows
-      .map((r) => `<tr><td>${escapeHtml(r.account_id)}</td><td>${escapeHtml(r.target_id)}</td><td>${r.day}</td><td>${escapeHtml(r.status)}</td><td>${escapeHtml(r.evidence)}</td><td>${escapeHtml(r.detail || '')}</td></tr>`)
+      .map((r) => {
+        const st = r.status || '';
+        const stText = HIST_STATUS[st] || st || '—';
+        const stCls = st === 'sent' ? 'on' : (st === 'failed' ? 'off' : 'none');
+        const evText = HIST_EVIDENCE[r.evidence] || r.evidence || '—';
+        // 悬停显示原始 ID，界面只显示账号名/好友名，避免长 ID 撑爆列宽
+        const acc = r.account_label || r.account_id || '';
+        const tgt = r.target_label || r.target_id || '';
+        return `<tr><td class="h-acc" title="${escapeHtml(r.account_id || '')}">${escapeHtml(acc)}</td>`
+          + `<td class="h-tgt" title="${escapeHtml(r.target_id || '')}">${escapeHtml(tgt)}</td>`
+          + `<td class="h-day">${escapeHtml(r.day || '')}</td>`
+          + `<td class="h-st"><span class="pill ${stCls}">${escapeHtml(stText)}</span></td>`
+          + `<td class="h-ev">${escapeHtml(evText)}</td>`
+          + `<td class="h-detail">${escapeHtml(r.detail || '')}</td></tr>`;
+      })
       .join('') || '<tr><td colspan="6" class="empty">暂无记录</td></tr>';
     updateOverviewToday(rows);
   } catch (e) {
