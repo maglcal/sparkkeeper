@@ -1,5 +1,11 @@
 #!/bin/bash
 
 ### This script is called before the user installs the application.
+# 只负责把持久化目录建出来（属主由容器 entrypoint 统一对齐，避免两处用不同 uid 打架）。
+
+for d in /var/apps/sparkkeeper/shares/sparkkeeper/etc \
+         /var/apps/sparkkeeper/shares/sparkkeeper/data; do
+    mkdir -p "$d" 2>/dev/null || true
+done
 
 exit 0

@@ -197,8 +197,16 @@ def _profile_lock_path(account_id: str) -> Path:
     """跨进程文件锁的位置：profile 目录内（持久卷），cron 与 Web 两进程共用。"""
     safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in account_id)
     p = Path(DEFAULT_PROFILE_ROOT) / safe
-    p.mkdir(parents=True, exist_ok=True)
-    _harden_dir(p)
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+        _harden_dir(p)
+    except PermissionError as exc:
+        # 典型场景：飞牛把数据目录建成了 root 属主，容器内普通用户写不进去。
+        # 原样抛 PermissionError 前端只会显示"读取失败"，用户完全看不出该怎么办。
+        raise RuntimeError(
+            f"账号数据目录不可写：{p}（权限不足）。请重启应用让容器重新对齐目录属主；"
+            "仍失败说明宿主目录被改成了其他属主，需在 NAS 上把该目录的属主改回应用用户。"
+        ) from exc
     return p / ".browser.lock"
 
 
@@ -232,7 +240,14 @@ def account_lock(account_id: str, *, wait: float | None = None):
         raise RuntimeError(f"账号 {account_id} 的浏览器忙了 {timeout:.0f} 秒还没释放")
     try:
         lock_path = _profile_lock_path(account_id)
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        except PermissionError as exc:
+            # 目录可写但锁文件本身属主不对（旧版本以 root 跑过会留下 600 的锁文件）
+            raise RuntimeError(
+                f"无法写入浏览器锁文件：{lock_path}（权限不足）。"
+                "请重启应用让容器重新对齐文件属主。"
+            ) from exc
         deadline = time.monotonic() + timeout
         try:
             while True:

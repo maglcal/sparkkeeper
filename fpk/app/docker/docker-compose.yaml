@@ -1,11 +1,12 @@
 services:
   sparkkeeper:
     # 飞牛不现场构建镜像，此处必须是已推送到公共仓库的真实引用
-    image: crpi-jrlxnpgdofwh5fht.cn-chengdu.personal.cr.aliyuncs.com/maglcal/sparkkeeper:v0.1.2-b20261209171643
+    image: crpi-jrlxnpgdofwh5fht.cn-chengdu.personal.cr.aliyuncs.com/maglcal/sparkkeeper:v0.1.2-b20261209173417
     container_name: sparkkeeper
     restart: unless-stopped
-    # 使用飞牛包用户身份，确保能在 target 目录创建网关 Unix Socket。
-    user: "${TRIM_UID:-1000}:${TRIM_GID:-1000}"
+    # 以 root 启动，由 entrypoint 把飞牛建的持久化目录属主对齐到 TRIM_UID，
+    # 然后立刻 setpriv 降权，长期仍是普通用户（不修属主会在写锁文件时 EACCES）。
+    user: "0:0"
     # 4G 小主机保护：没有硬上限时浏览器峰值会拖死整个系统（现场已复现卡死）。
     # 实测抓取/发送峰值约 1GB，登录验证略高；限到 1.5G 后最坏情况只是容器内
     # Chromium 被回收、本轮任务失败重试，宿主机不再被拖死。memswap 与 limit
@@ -20,6 +21,9 @@ services:
     shm_size: 256mb
     environment:
       TZ: ${TZ:-Asia/Shanghai}
+      # entrypoint 用它把挂载目录属主对齐后再降权；容器内不传就会拿到空值。
+      TRIM_UID: ${TRIM_UID:-1000}
+      TRIM_GID: ${TRIM_GID:-1000}
       # 只监听飞牛统一网关的 Unix Socket，不发布任何 TCP 端口。
       SPARKFLOW_GATEWAY_MODE: "1"
       SPARKFLOW_GATEWAY_PREFIX: /app/sparkkeeper

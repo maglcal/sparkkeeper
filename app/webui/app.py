@@ -90,6 +90,21 @@ def _prune_streak_jobs(now: float | None = None) -> None:
             _streak_jobs.pop(jid, None)
 
 
+_ERROR_LABELS = {
+    "PermissionError": "文件权限不足",
+    "FileNotFoundError": "文件不存在",
+    "TimeoutError": "操作超时",
+    "ConnectionError": "网络连接失败",
+    "RuntimeError": "运行失败",
+}
+
+
+def _error_label(exc: BaseException) -> str:
+    """给前端看的错误类别：技术类名换成人话，原始堆栈只留在运行日志里。"""
+    name = type(exc).__name__
+    return _ERROR_LABELS.get(name, name)
+
+
 def _run_streak_job(job_id: str, account_id: str) -> None:
     """后台线程：真正跑一次浏览器抓取，结果写回 _streak_jobs[job_id]。"""
     from core.douyin import client
@@ -119,9 +134,11 @@ def _run_streak_job(job_id: str, account_id: str) -> None:
     except Exception as exc:  # noqa: BLE001
         log.exception("火花抓取失败 job=%s", job_id)
         # 原文只进日志：Playwright 的异常常带本机路径与页面 URL，不该推到浏览器。
+        # 但我们自己抛的 RuntimeError 是给人看的中文说明（如目录权限不足），要透出。
+        detail = str(exc).strip() if isinstance(exc, RuntimeError) else ""
         _job_update(
             job_id, status="error", stage="error",
-            error=type(exc).__name__, detail="读取失败，详情见「运行日志」",
+            error=_error_label(exc), detail=detail or "读取失败，详情见「运行日志」",
         )
     finally:
         _job_update(job_id, finishedAt=time.time())
@@ -1302,9 +1319,10 @@ def douyin_streaks(request: Request, account_id: str):
     except Exception as exc:  # noqa: BLE001
         # 兼容用的同步旧接口：异常原文只写日志，不回前端（可能含路径/URL/令牌片段）。
         log.exception("读取火花状态失败")
+        detail = str(exc).strip() if isinstance(exc, RuntimeError) else ""
         return JSONResponse(
             status_code=500,
-            content={"error": type(exc).__name__, "detail": "读取失败，详情见运行日志"},
+            content={"error": _error_label(exc), "detail": detail or "读取失败，详情见运行日志"},
         )
 
     return {

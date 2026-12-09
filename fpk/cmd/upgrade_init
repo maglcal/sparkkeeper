@@ -1,5 +1,11 @@
 #!/bin/bash
 
 ### This script is called before the user upgrades the application.
+# 升级不重建目录，属主统一交给容器 entrypoint 处理。
+
+for d in /var/apps/sparkkeeper/shares/sparkkeeper/etc \
+         /var/apps/sparkkeeper/shares/sparkkeeper/data; do
+    [ -d "$d" ] || mkdir -p "$d" 2>/dev/null || true
+done
 
 exit 0

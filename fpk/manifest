@@ -16,4 +16,4 @@ ctl_stop              = true
 # 只走统一网关 Unix Socket，不监听任何 TCP 端口，端口检查无对象可查，关掉。
 checkport             = false
 disable_authorization_path = false
-changelog             = 修复桌面入口下保存设置、加入续火对象误报「拒绝跨站请求」；修复扫码登录二维码与二次验证画面不显示；网关模式不再监听任何 TCP 端口，非管理员显示可读提示页
+changelog             = 修复装包后数据目录权限不足导致「读取失败：PermissionError」、火花状态与续火对象列表读不出来；容器启动自动对齐数据目录属主，权限不足时给出可读提示

@@ -44,17 +44,27 @@ RUN python -m playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/* \
     && chmod -R a+rX /ms-playwright
 
+# 单独一层装降权工具：entrypoint 用 setpriv 从 root 切回应用用户。
+# 放这里而不是第一个 apt 层，避免改了它就把 pip / Chromium 的缓存全作废。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends util-linux \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY app /app
 # 首次启动时由 serve_all.sh 复制到挂载的 etc 目录作为初始配置
 COPY config.example.json /app/config.example.json
 
-# 非 root 运行；数据目录由 compose 挂载，运行时创建
+# 默认非 root 运行；飞牛包会以 root 起（见 entrypoint），对齐挂载目录属主后降权。
 RUN useradd --create-home --shell /bin/sh sparkflow \
-    && mkdir -p /app/data /app/logs /app/etc /app/var \
+    && mkdir -p /app/data /app/logs /app/etc /app/var/home \
     && chown -R sparkflow:sparkflow /app
 USER sparkflow
 
 EXPOSE 8787
+
+# 入口负责：root 时对齐挂载卷属主 → 降权 → 执行 CMD。
+# 飞牛的 data-share 目录是 root 建的，不修属主会在写 .browser.lock 时 EACCES。
+ENTRYPOINT ["sh", "/app/scripts/entrypoint.sh"]
 
 # 默认同时启动 Xvfb + 调度器 + Web 控制台（fpk 单容器形态）。
 # 纯 Web 调试可覆盖：docker run ... sparkflow-nas python main.py --web --host 0.0.0.0
