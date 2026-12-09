@@ -49,7 +49,13 @@ python scripts/ensure_config.py || echo "[serve_all] 配置校正失败，沿用
 
 python scripts/cron_runner.py --loop &
 SCHED_PID=$!
-python main.py --web --host 0.0.0.0 --port "${SPARKFLOW_UI_PORT:-8787}" &
+# 网关模式只监听 Unix Socket：这里连 host/port 都不传，免得哪天环境变量丢了
+# 又退回 0.0.0.0:8787 这种公网可直连的形态（审核就是这么被拒的）。
+if [ "${SPARKFLOW_GATEWAY_MODE:-}" = "1" ]; then
+  python main.py --web &
+else
+  python main.py --web --host "${SPARKFLOW_BIND_ADDRESS:-0.0.0.0}" --port "${SPARKFLOW_UI_PORT:-8787}" &
+fi
 WEB_PID=$!
 
 cleanup() {

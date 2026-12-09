@@ -1,6 +1,12 @@
 const $ = (s) => document.querySelector(s);
 // 同时兼容独立端口（/）与飞牛统一网关（/app/sparkkeeper/）。
 const APP_BASE = new URL('../', document.currentScript.src).href;
+// 服务端返回的图片地址是站点根路径（/api/...），在网关前缀下必须补上本应用前缀，
+// 否则请求会打到飞牛根路径上 404：二维码和二次验证画面都会空白，登录直接做不了。
+const appAsset = (p) => new URL(String(p).replace(/^\//, ''), APP_BASE).href;
+// 走飞牛统一网关时路径前缀不是 "/"；用它区分"没管理员权限"和"没填访问令牌"，
+// 否则网关模式下会提示用户去加 ?token=，越看越糊涂。
+const IN_GATEWAY = new URL(APP_BASE).pathname.length > 1;
 
 const state = {
   accounts: [],
@@ -26,7 +32,11 @@ async function api(path, opts = {}) {
   if (!res.ok) {
     let msg = data.detail !== undefined && data.detail !== '' ? data.detail : (data.error || `HTTP ${res.status}`);
     if (res.status === 401) {
-      msg = '未授权：控制台开启了访问令牌，请在地址后加 ?token=你的令牌 打开一次';
+      msg = IN_GATEWAY
+        ? '没有访问权限：请用飞牛管理员账号，从 NAS 桌面的「火花管家」图标进入'
+        : '未授权：请用带 ?token=你的令牌 的地址打开一次';
+    } else if (res.status === 403 && /跨站/.test(String(msg))) {
+      msg = '这次操作被安全校验拦下了，请刷新页面重试；如果每次保存都这样，说明版本过旧，请更新到最新版';
     }
     const err = new Error(msg || `HTTP ${res.status}`);
     err.payload = data;
@@ -251,7 +261,7 @@ function openQrModal(sess) {
         $('#qrImg').parentElement.classList.remove('hidden');
         $('#verifyPane').classList.add('hidden');
         if (s.qrUrl && s.qrUrl !== state.lastQrUrl) {
-          $('#qrImg').src = `${s.qrUrl}&t=${Date.now()}`;
+          $('#qrImg').src = `${appAsset(s.qrUrl)}&t=${Date.now()}`;
           state.lastQrUrl = s.qrUrl;
           shownQr = true;
         }
@@ -265,7 +275,7 @@ function openQrModal(sess) {
         const v = s.verify || {};
         $('.code-row').classList.toggle('hidden', !v.needCode);
         if (s.screenUrl && s.screenUrl !== state.lastScreenUrl) {
-          $('#screenImg').src = `${s.screenUrl}&t=${Date.now()}`;
+          $('#screenImg').src = `${appAsset(s.screenUrl)}&t=${Date.now()}`;
           state.lastScreenUrl = s.screenUrl;
         }
         $('#qrState').textContent = `${s.detail || '需要完成二次验证'}${s.leftSeconds ? `（还剩 ${Math.ceil(s.leftSeconds / 60)} 分钟）` : ''}`;

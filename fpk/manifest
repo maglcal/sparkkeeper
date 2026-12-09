@@ -1,5 +1,5 @@
 appname               = sparkkeeper
-version               = 0.1.3
+version               = 0.1.2
 display_name          = 火花管家
 desc                  = 每天定时替你给指定好友发一条消息，维持抖音连续互动天数（火花）。支持扫码登录（含二次验证）、按昵称定位会话、发送后回读火花状态；每天一个时间点自动发一条，防重复记录、Bark / Webhook 通知与网页控制台。
 platform              = x86
@@ -13,6 +13,7 @@ desktop_uidir         = ui
 desktop_applaunchname = sparkkeeper.Application
 
 ctl_stop              = true
-checkport             = true
+# 只走统一网关 Unix Socket，不监听任何 TCP 端口，端口检查无对象可查，关掉。
+checkport             = false
 disable_authorization_path = false
-changelog             = 修复飞牛桌面入口下保存设置、加入续火对象、立即执行误报「拒绝跨站请求」的问题；网关模式改用浏览器内置来源标记判跨站，正常操作放行、外站伪造仍拦截
+changelog             = 修复桌面入口下保存设置、加入续火对象误报「拒绝跨站请求」；修复扫码登录二维码与二次验证画面不显示；网关模式不再监听任何 TCP 端口，非管理员显示可读提示页

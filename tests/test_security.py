@@ -174,6 +174,49 @@ def test_gateway_rejects_non_admin_and_missing_identity(env, monkeypatch):
         assert r.status_code == 401
 
 
+def test_gateway_accepts_numeric_admin_flag(env, monkeypatch):
+    """有的系统版本把管理员标记成 1 而不是 true，认死 true 会让管理员进不去。"""
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("SPARKFLOW_GATEWAY_MODE", "1")
+    headers = {"X-Trim-Userid": "1000", "X-Trim-Username": "admin", "X-Trim-Isadmin": "1"}
+    with TestClient(app) as c:
+        assert c.get("/app/sparkkeeper/api/status", headers=headers).status_code == 200
+
+
+def test_gateway_non_admin_gets_readable_page(env, monkeypatch):
+    """桌面入口是浏览器直开页面：给说明页，别在窗口里甩一段 JSON。"""
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("SPARKFLOW_GATEWAY_MODE", "1")
+    headers = {"X-Trim-Userid": "1001", "X-Trim-Username": "user", "X-Trim-Isadmin": "false",
+               "Accept": "text/html"}
+    with TestClient(app) as c:
+        r = c.get("/app/sparkkeeper/", headers=headers)
+        assert r.status_code == 403
+        assert "管理员" in r.text and "<html" in r.text.lower()
+
+
+def test_gateway_prefix_reaches_image_routes(env, monkeypatch):
+    """前缀改写必须保留查询串并命中真实路由，否则二维码图片会落到网关 404。"""
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("SPARKFLOW_GATEWAY_MODE", "1")
+    headers = {"X-Trim-Userid": "1000", "X-Trim-Username": "admin", "X-Trim-Isadmin": "true"}
+    with TestClient(app) as c:
+        r = c.get("/app/sparkkeeper/api/douyin/login/qr/nosuchtoken?v=1", headers=headers)
+        assert r.status_code == 404
+        assert r.json()["detail"] == "二维码还没生成", "请求没进到业务路由（被前缀吞了）"
+
+
+def test_frontend_resolves_qr_and_screen_under_app_base():
+    """服务端给的是站点根路径，前端必须补上应用前缀，否则网关下二维码/验证画面全 404。"""
+    assert "appAsset(s.qrUrl)" in JS
+    assert "appAsset(s.screenUrl)" in JS
+    assert "src = `${s.qrUrl}" not in JS
+    assert "src = `${s.screenUrl}" not in JS
+
+
 # ---------------------------------------------------------------- 令牌模式（cookie）
 def test_token_bootstrap_sets_cookie_and_redirects(client):
     r = client.get(f"/?token={TOKEN}", follow_redirects=False)

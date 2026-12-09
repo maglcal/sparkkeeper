@@ -10,8 +10,9 @@
    之后页面里的接口与二维码图片都靠 cookie 自动带上；脚本/curl 用 Authorization。
 
 另外，所有写操作都要求同源：浏览器跨站发起的 POST 一定带 Origin，与 Host 不符
-即 403。这一条与"内网即信任"无关 —— 局域网里任何网页都能往 NAS 的 8787 端口发
-text/plain 的简单请求（不受预检拦截），只靠 IP 判断挡不住 CSRF。
+即 403（网关模式下改用 Sec-Fetch-Site，网关会改写 Host，详见 _same_origin）。
+这一条与"内网即信任"无关 —— 局域网里任何网页都能往控制台发 text/plain 的简单请求
+（不受预检拦截），只靠 IP 判断挡不住 CSRF。
 
 config.json 以只读挂载为主，接口不提供在线写配置，避免凭据与状态被 web 层污染。
 """
@@ -256,7 +257,9 @@ def _authorized(request: Request) -> bool:
         uid = request.headers.get("x-trim-userid", "").strip()
         username = request.headers.get("x-trim-username", "").strip()
         is_admin = request.headers.get("x-trim-isadmin", "").strip().lower()
-        return bool(uid) and bool(username) and is_admin == "true"
+        # 官方文档写的是 true/false，但不同版本系统曾出现 1/0，多收几种写法免得
+        # 管理员被判成非管理员、整站进不去。
+        return bool(uid) and bool(username) and is_admin in ("true", "1", "yes", "on")
     token = _ui_token()
     if not token:
         # 独立部署没有默认凭据：未配置令牌时拒绝所有来源，包括回环和私网。
@@ -315,6 +318,19 @@ code{background:rgba(255,255,255,.08);padding:2px 6px;border-radius:5px}</style>
 浏览器会记住它；之后正常访问即可。</p>
 <p style="opacity:.6">令牌通过环境变量 <code>SPARKFLOW_UI_TOKEN</code> 设置。</p></div></html>"""
 
+# 网关模式下页面被拒时给一页能看懂的话，而不是在桌面窗口里甩一段 JSON。
+# 注意这里不发任何数据、不带任何接口信息，只是静态说明。
+_GATEWAY_DENY_PAGE = """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<title>火花管家 · 没有访问权限</title>
+<style>body{font:15px/1.7 -apple-system,"PingFang SC",sans-serif;background:#1b1410;
+color:#f2e7dc;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}
+div{max-width:520px;padding:28px 32px;border:1px solid rgba(255,255,255,.12);border-radius:14px}
+b{color:#ffb27a}</style>
+<div><h3 style="margin:0 0 12px">没有访问权限</h3>
+<p>火花管家只允许<b>飞牛管理员</b>打开。当前登录的账号不是管理员，
+或登录状态已经失效。</p>
+<p style="opacity:.6">请用管理员账号登录飞牛，再从桌面上的「火花管家」图标进入。</p></div></html>"""
+
 
 @app.middleware("http")
 async def access_control(request: Request, call_next):
@@ -338,6 +354,10 @@ async def access_control(request: Request, call_next):
     if not _authorized(request):
         if not _gateway_mode() and path == "/":
             return HTMLResponse(_LOGIN_PAGE, status_code=401)
+        # 浏览器直接打开页面（桌面入口）时给说明页；接口调用仍回 JSON，前端好处理。
+        wants_html = "text/html" in (request.headers.get("accept") or "")
+        if _gateway_mode() and wants_html and request.method in ("GET", "HEAD"):
+            return HTMLResponse(_GATEWAY_DENY_PAGE, status_code=403)
         return JSONResponse(status_code=401, content={"detail": "未授权"})
     if request.method not in SAFE_METHODS and not _same_origin(request):
         return JSONResponse(status_code=403, content={"detail": "拒绝跨站请求"})
@@ -1346,4 +1366,12 @@ def run_web_app(host: str = "0.0.0.0", port: int = 8787) -> None:
             os.unlink(socket_path)
         uvicorn.run(app, uds=socket_path, log_level="info")
     else:
+        # 没有令牌就没有身份来源：只监听回环，绝不对局域网/公网开 0.0.0.0。
+        # 独立部署的用户会看到 8787 连不上，日志里有明确原因，好过"能连但全 401"。
+        if not _ui_token() and host not in ("127.0.0.1", "localhost", "::1"):
+            log.warning(
+                "未配置 SPARKFLOW_UI_TOKEN：没有身份来源，已强制只监听 127.0.0.1（忽略 host=%s）。"
+                "需要远程访问请先设置访问令牌。", host,
+            )
+            host = "127.0.0.1"
         uvicorn.run(app, host=host, port=port, log_level="info")
