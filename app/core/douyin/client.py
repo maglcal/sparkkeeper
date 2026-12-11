@@ -439,20 +439,79 @@ def open_im(page, *, wait_ms: int = OPEN_IM_WAIT_MS, block_images: bool | None =
             landed = getattr(page, "url", None) or url
             return LoginState("unknown", f"私信入口 {entry_rounds * 2} 秒未渲染（{landed}）")
         try:
-            entry.click(timeout=8000)
+            # 2026-12-11 探针 v16-v26 定案：开浮层必须用 page.evaluate 内联
+            # JS click。用 Playwright locator 链开浮层（locator.click 可信
+            # 点击 / locator.evaluate）会杀死后续可信输入——点击通道归零
+            # （v26 G1 locator 后 click delta=0、v25 R4 同；v16-v21 全灭），
+            # page.evaluate 内联开浮层 4/4 存活（v23 P3 / v25 R2 / v26 G2
+            # / v18 A-js），导航次数无关（v26 G2 nav2 全活），v7/v9b 成功
+            # 路径即 page.evaluate。文字消息不依赖可信输入（execCommand
+            # 插入），不受影响。
+            # v32 补充（推翻 v8）：send_sticker 原以为必须可信点击（"合成
+            # 点击到不了发送逻辑"是 v8 打错元素的错误结论）——实际处理器
+            # 在表情项子元素 imgBox 且不查 isTrusted，合成派发即可发送
+            # （v32d D1）。故表情链路不再依赖 CDP 输入通道，本内联开浮层
+            # 与 v32 强显兜底构成全合成链。
+            clicked = page.evaluate(
+                """(sels) => {
+                  for (const sel of sels) {
+                    let nodes = [];
+                    try {
+                      if (sel.startsWith('xpath=')) {
+                        const r = document.evaluate(
+                          sel.slice(6), document, null,
+                          XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+                        for (let i = 0; i < r.snapshotLength; i++) {
+                          nodes.push(r.snapshotItem(i));
+                        }
+                      } else {
+                        nodes = [...document.querySelectorAll(sel)];
+                      }
+                    } catch (e) { continue; }
+                    for (const n of nodes) {
+                      const st = getComputedStyle(n);
+                      const r2 = n.getBoundingClientRect();
+                      if (st.display !== 'none' && st.visibility !== 'hidden'
+                          && r2.width > 0) {
+                        n.click();
+                        return true;
+                      }
+                    }
+                  }
+                  return false;
+                }""", list(IM_ENTRY_CANDIDATES))
+            if not clicked:
+                raise RuntimeError("im-entry 未找到可见候选")
         except Exception as exc:  # noqa: BLE001
-            # 偶发：页面还在渲染时入口元素已在 DOM 里但点不动（TimeoutError）。
-            # 这**不代表未登录**——直接报 need_login 会让上层放弃本轮，
-            # 用户看到的就是"明明登录了却抓不到好友"。这里退到坐标点击再试一次。
-            log.warning("私信入口常规点击失败（%s），改用坐标点击", type(exc).__name__)
+            # 内联点击失败退 locator 可信点击——走到这里大概率后续可信
+            # 输入已被屏蔽，但旧行为总比打不开浮层强。
+            log.warning("私信入口内联 JS 点击失败（%s），改用可信点击",
+                        type(exc).__name__)
             try:
-                box = entry.bounding_box()
-                if box:
-                    page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
-                else:
-                    return LoginState("unknown", f"私信入口不可点：{type(exc).__name__}")
-            except Exception as exc2:  # noqa: BLE001
-                return LoginState("unknown", f"点私信入口失败：{type(exc2).__name__}")
+                entry.click(timeout=8000)
+            except Exception as exc:  # noqa: BLE001
+                # 偶发：页面还在渲染时入口元素已在 DOM 里但点不动（TimeoutError）。
+                # 这**不代表未登录**——直接报 need_login 会让上层放弃本轮，
+                # 用户看到的就是"明明登录了却抓不到好友"。这里退到坐标点击再试一次。
+                log.warning("私信入口常规点击失败（%s），改用坐标点击", type(exc).__name__)
+                try:
+                    box = entry.bounding_box()
+                    if box:
+                        page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                    else:
+                        return LoginState("unknown", f"私信入口不可点：{type(exc).__name__}")
+                except Exception as exc2:  # noqa: BLE001
+                    return LoginState("unknown", f"点私信入口失败：{type(exc2).__name__}")
+
+        # v32 强显兜底（幂等）：内联点击激活模块后，会话列表浮层可能仍被
+        # 祖先链上 display:none/visibility:hidden/width===0 的节点藏着
+        # ——15:54 失败现场即此形态（入口点开但浮层不可见）。纯样式修正、
+        # 不碰输入通道，每次 open_im 无条件跑一遍。尽力而为：evaluate
+        # 抛异常（导航竞态等）也不许杀掉 open 流程，后面照常 detect_login。
+        try:
+            page.evaluate(_FORCE_IM_DIALOG_JS)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("私信浮层强显兜底失败（不影响主流程）：%s", type(exc).__name__)
 
         page.wait_for_timeout(wait_ms)
         state = detect_login(page)
@@ -885,12 +944,60 @@ _DOM_ENTER_JS = r"""
                  code: 'Enter', keyCode: 13, which: 13 };
   for (const Ctor of ['KeyboardEvent']) {
     for (const type of ['keydown', 'keypress', 'keyup']) {
-      el.dispatchEvent(new Ctor(type, base));
+      // 2026-12-11 v32 修复：Ctor 是字符串，new Ctor 一直 TypeError
+      //（"Ctor is not a constructor"），被调用方 try/except 吞掉——
+      // DOM 回车兜底从上线起从未真正派发过事件。必须 new window[Ctor]。
+      el.dispatchEvent(new window[Ctor](type, base));
     }
   }
   return true;
 }
 """
+
+# 对打标表情项派发合成点击全序列（2026-12-11 探针 v32 定案的发送触发方式）。
+# 发送处理器挂在表情项的 imgBox 子元素上（onClick → handleSendEmoji），
+# 不检查 isTrusted，合成点击即可发送（v32d D1 实锤：POST message/send +
+# 气泡回显）。两个坑：① 派发到外层项会被面板祖先的 onClick stopPropagation
+# 吞掉（v8 的"合成到不了发送逻辑"实为点错元素）；② 打开私信模块后 CDP
+# 可信输入通道晚间必死（v32c/d），locator.click 派发不出去。合成链
+# 不依赖输入通道，昼夜一致。
+_SYN_STICKER_CLICK_JS = r"""() => {
+  const el = document.querySelector('[data-sp-sticker-target="1"]');
+  if (!el) return 'no-target';
+  const r = el.getBoundingClientRect();
+  const base = {bubbles: true, cancelable: true, view: window,
+                clientX: r.x + r.width / 2, clientY: r.y + r.height / 2,
+                button: 0, buttons: 1, detail: 1};
+  for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+    const C = type.indexOf('pointer') === 0 ? PointerEvent : MouseEvent;
+    el.dispatchEvent(new C(type, Object.assign({pointerId: 1, isPrimary: true}, base)));
+  }
+  return 'dispatched';
+}"""
+
+# 强显私信浮层容器链（open_im 兜底，v32 定案）：晚间内联点击点得到入口
+# 但 app 状态机拒绝打开浮层（conv 在 DOM、visible=0、祖先 KTRSIMc5
+# display:none）。把 im-dialog 到 body 的隐藏祖先链翻成可见是幂等操作：
+# 已打开时无可见改动，拒绝打开时直接点亮列表，detect_login 的
+# is_visible 检查随之通过。纯样式操作、不碰输入通道（可信点击开浮层
+# 会杀输入，v30/v31）。没有浮层时原样返回 false。
+_FORCE_IM_DIALOG_JS = r"""() => {
+  const dlg = document.querySelector('[data-e2e="im-dialog"]');
+  if (!dlg) return false;
+  let el = dlg;
+  while (el && el.nodeType === 1) {
+    const st = getComputedStyle(el);
+    const r = el.getBoundingClientRect();
+    if (st.display === 'none' || st.visibility === 'hidden' || r.width === 0) {
+      el.style.setProperty('display', 'block', 'important');
+      el.style.setProperty('visibility', 'visible', 'important');
+      if (r.width === 0) el.style.setProperty('width', 'auto', 'important');
+    }
+    if (el === document.body) break;
+    el = el.parentElement;
+  }
+  return true;
+}"""
 
 
 def _find_input(page):
@@ -1255,23 +1362,22 @@ _LOCATE_STICKER_JS = r"""
   }
   try { hit.scrollIntoView({block: 'nearest'}); } catch (e) {}
 
-  // DOM 事件驱动点击（Xvfb 容器里真实鼠标会被页面吃掉），打到项和两层祖先
-  const targets = [hit];
-  let p = hit.parentElement;
-  for (let i = 0; i < 2 && p; i++) { targets.push(p); p = p.parentElement; }
-  for (const t of targets) {
-    const r = t.getBoundingClientRect();
-    const base = {bubbles: true, cancelable: true, view: window,
-                  clientX: r.x + r.width / 2, clientY: r.y + r.height / 2};
-    for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
-      const ev = type.startsWith('pointer')
-        ? new PointerEvent(type, Object.assign({pointerId: 1, isPrimary: true}, base))
-        : new MouseEvent(type, base);
-      t.dispatchEvent(ev);
-    }
+  // 只定位+标记，不点击（2026-12-11 探针 v32 定案，推翻 v8）：
+  // 发送处理器 onClick: ()=>{n(), e.handleSendEmoji(...)} 挂在表情项的
+  // 子元素 .imgBox 上，外层 .emojiItem 没有 onClick；面板祖先
+  // .emojiPanel 有 preventDefault+stopPropagation，从外层派发的合成
+  // 点击全被吞（v8 打错位置才得出"合成点击到不了发送逻辑"的错误
+  // 结论）。isTrusted 不检查：把事件合成派发到 imgBox 即可直接触发
+  // 发送（v32d D1 实锤：POST message/send + 气泡回显）。所以这里
+  // 打标打到 imgBox，点击上移到 send_sticker 的合成派发。
+  for (const el of document.querySelectorAll('[data-sp-sticker-target]')) {
+    el.removeAttribute('data-sp-sticker-target');
   }
+  const clickable = hit.querySelector('[class*="imgBox"]')
+    || hit.querySelector('img') || hit;
+  clickable.setAttribute('data-sp-sticker-target', '1');
   const img = hit.querySelector('img');
-  return {clicked: true, how: how, total: items.length, avail: avail,
+  return {located: true, how: how, total: items.length, avail: avail,
           src: img ? (img.getAttribute('src') || '') : ''};
 }
 """
@@ -1349,15 +1455,47 @@ def send_sticker(page, friend_name: str, sticker_name: str,
 
         idx = -1 if fallback_index is None else int(fallback_index)
         result = page.evaluate(_LOCATE_STICKER_JS, [sticker_name, idx])
-        if not isinstance(result, dict) or not result.get("clicked"):
+        if not isinstance(result, dict) or not result.get("located"):
             reason = (result or {}).get("reason") or "表情项定位失败"
             avail = (result or {}).get("avail") or []
             if avail:
                 log.info("表情面板可见项（前 30）：%s", "、".join(avail))
             _debug_shot(page, "sticker-not-found")
             return False, "none", f"{reason}；可见表情名已列在运行日志"
+
+        # 点击前必须聚焦输入框（2026-12-11 探针 v7 实锤）：编辑器没焦点时
+        # 点表情会被静默忽略——事件到达、面板可能还收起，但 0 请求 0 气泡。
+        # 用 focus() 不用 click()：面板展开时盖住输入框，click 会超时（v5）。
+        box = _find_input(page)
+        if box is None:
+            return False, "none", "表情项已定位但找不到输入框（无法聚焦）"
+        try:
+            box.focus(timeout=2000)
+        except Exception:  # noqa: BLE001
+            try:
+                box.evaluate("el => el.focus()")
+            except Exception as exc:  # noqa: BLE001
+                return False, "none", f"输入框聚焦失败（{type(exc).__name__}）"
+
+        # 合成派发到 imgBox（v32 定案）：发送处理器挂在子元素 imgBox 上，
+        # 且不检查 isTrusted——合成 pointer/mouse 全序列即可触发发送
+        # （v32d D1 实锤 POST message/send + 气泡）。不用 locator 可信
+        # 点击：晚间打开私信模块后 CDP 输入通道几秒内无条件死亡
+        # （v32d M1→force→空等全灭），可信点击路线晚间不可用。
+        try:
+            click_ret = page.evaluate(_SYN_STICKER_CLICK_JS)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("表情合成点击失败：%s：%s", type(exc).__name__, exc)
+            _debug_shot(page, "sticker-click-failed")
+            return False, "none", (
+                f"表情项已定位并聚焦，但合成点击失败（{type(exc).__name__}）")
+        if click_ret != "dispatched":
+            log.warning("表情合成点击未派发：%s", click_ret)
+            _debug_shot(page, "sticker-click-failed")
+            return False, "none", (
+                "表情项已定位并聚焦，但合成点击失败（打标元素不在 DOM）")
         log.info(
-            "已点击表情项（匹配方式 %s，面板共 %s 项）",
+            "已合成点击表情项（匹配方式 %s，面板共 %s 项）",
             result.get("how"), result.get("total"),
         )
 

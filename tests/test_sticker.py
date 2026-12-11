@@ -83,7 +83,12 @@ def test_client_exposes_sticker_entrypoints():
 def test_locate_sticker_js_is_nontrivial():
     js = client._LOCATE_STICKER_JS
     assert "emojiPanel" in js          # 面板定位
-    assert "dispatchEvent" in js       # DOM 事件驱动（Xvfb 里鼠标不可靠）
+    # 定位后打标、不点击（2026-12-11 探针 v32 定案，推翻 v8）：发送处理器
+    # 挂在表情项子元素 imgBox 上且不查 isTrusted，打标必须打到 imgBox，
+    # 点击由 Python 侧合成派发（_SYN_STICKER_CLICK_JS）
+    assert "data-sp-sticker-target" in js
+    assert "imgBox" in js              # 打标目标是发送处理器所在的子元素
+    assert "dispatchEvent" not in js   # 派发逻辑必须已移出定位 JS
     assert "fallbackIndex" in js       # 序号兜底
     assert "scrollTop" in js           # 虚拟渲染滚动重找
 
@@ -196,13 +201,18 @@ def test_send_sticker_failure_detail_carries_thumb_stats():
         def evaluate(self, js, arg=None):
             return True
 
+        def focus(self, timeout=None):
+            return True
+
     class _Page:
         def wait_for_timeout(self, ms):
             clock["t"] += ms / 1000.0
 
         def evaluate(self, js, arg=None):
-            if arg is not None:  # _LOCATE_STICKER_JS：定位+点击
-                return {"clicked": True, "how": "exact", "total": 24, "avail": []}
+            if arg is not None:  # _LOCATE_STICKER_JS：定位+打标（不点击）
+                return {"located": True, "how": "exact", "total": 24, "avail": []}
+            if js == client._SYN_STICKER_CLICK_JS:  # v32 合成点击
+                return "dispatched"
             return "DIV | | fake | "  # 失败现场 activeElement 取证
 
     with ExitStack() as stack:
@@ -231,3 +241,102 @@ def test_send_sticker_failure_detail_carries_thumb_stats():
     assert evidence == "none"
     assert "16 秒内未见气泡回显" in detail
     assert "面板缩略图 0/24 已加载" in detail
+
+
+# ------------------------------- 聚焦 + 合成点击（2026-12-11 探针 v32 定案）
+def _run_send_sticker(events, *, click_exc=None, bubbles=None):
+    """打桩跑 send_sticker 成功/点击失败路径，记录 focus/syn-click 事件顺序。
+
+    events: 列表，按发生顺序追加 "focus" / "syn-click"。
+    click_exc: 非 None 时合成点击（page.evaluate）抛该异常（测失败分支）。
+    bubbles: _bubbles 按调用次序返回的序列；默认第 1 次空（基线）、
+             之后返回稳定干净气泡（两次采样即判成功）。
+    """
+    clock = {"t": 1000.0}
+
+    class _FakeTime:
+        @staticmethod
+        def time():
+            return clock["t"]
+
+    hit = {"fromMe": True, "imgs": 1, "pending": False, "failed": False,
+           "text": "", "src": ""}
+    calls = {"bubbles": 0}
+
+    def fake_bubbles(page, limit=20):
+        calls["bubbles"] += 1
+        if bubbles is not None:
+            i = min(calls["bubbles"] - 1, len(bubbles) - 1)
+            return bubbles[i]
+        return [] if calls["bubbles"] <= 1 else [hit]
+
+    class _Box:
+        def evaluate(self, js, arg=None):
+            return True
+
+        def focus(self, timeout=None):
+            events.append("focus")
+            return True
+
+    class _Page:
+        def wait_for_timeout(self, ms):
+            clock["t"] += ms / 1000.0
+
+        def evaluate(self, js, arg=None):
+            if arg is not None:  # _LOCATE_STICKER_JS：定位+打标（不点击）
+                return {"located": True, "how": "exact", "total": 24, "avail": []}
+            if js == client._SYN_STICKER_CLICK_JS:  # v32 合成点击（无 locator）
+                events.append("syn-click")
+                if click_exc is not None:
+                    raise click_exc
+                return "dispatched"
+            return "DIV | | fake | "
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(client, "time", _FakeTime))
+        stack.enter_context(
+            patch.object(client, "find_conversation",
+                         lambda page, name: (object(), name)))
+        stack.enter_context(patch.object(client, "_open_chat", lambda *a: True))
+        stack.enter_context(
+            patch.object(client, "_chat_title", lambda page: "丶许诺"))
+        stack.enter_context(patch.object(client, "_find_input", lambda page: _Box()))
+        stack.enter_context(patch.object(client, "_bubbles", fake_bubbles))
+        stack.enter_context(
+            patch.object(client, "_open_sticker_panel", lambda page: True))
+        stack.enter_context(
+            patch.object(client, "_wait_sticker_thumbs", lambda page: (24, 24)))
+        stack.enter_context(
+            patch.object(client, "_sticker_thumbs", lambda page: (24, 24)))
+        stack.enter_context(patch.object(client, "_debug_shot", lambda *a: None))
+        stack.enter_context(
+            patch.object(client, "_restore_composer", lambda page: None))
+        return client.send_sticker(_Page(), "丶许诺", "续火花")
+
+
+def test_send_sticker_focuses_before_click():
+    """先聚焦输入框、再对打标元素做合成派发——顺序不能反。
+
+    探针对照（2026-12-11 v32 定案）：处理器在表情项子元素 imgBox 且不查
+    isTrusted，合成 pointer/mouse 全序列即可发送（D1 实锤）；晚间 CDP
+    可信输入通道会死，故点击必须走合成派发而非 locator 可信点击。
+    保留聚焦：DOM 回车兜底（_DOM_ENTER_JS）需要编辑器持焦。
+    """
+    events = []
+    ok, evidence, detail = _run_send_sticker(events)
+    assert ok, detail
+    assert evidence == "page_echo"
+    assert events.index("focus") < events.index("syn-click")
+    assert "locator" not in "".join(events)  # 不再依赖 locator 可信点击
+
+
+def test_send_sticker_click_failure_returns_detail():
+    """定位、聚焦都成功但合成点击失败：如实报点击失败，别混成定位问题。"""
+    events = []
+    ok, evidence, detail = _run_send_sticker(
+        events, click_exc=RuntimeError("boom"))
+    assert not ok
+    assert evidence == "none"
+    assert "RuntimeError" in detail
+    assert "聚焦" in detail
+    assert "syn-click" in events  # 确实走到了点击这一步
