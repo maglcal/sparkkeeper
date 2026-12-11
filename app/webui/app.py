@@ -406,7 +406,13 @@ def index(request: Request):
         if not _authorized(request):
             return HTMLResponse(_LOGIN_PAGE, status_code=401)
     stats.on_ui_open()
-    return FileResponse(os.path.join(STATIC, "index.html"))
+    # 飞牛桌面应用用内嵌 WebView 打开控制台，会顽固缓存 index.html（强刷常常无效），
+    # 导致升级后仍显示旧页面（例如新加的反馈按钮看不见）。这里显式要求每次重新验证，
+    # 配合 FileResponse 自带的 ETag/Last-Modified，页面一更新就能被拉到。
+    return FileResponse(
+        os.path.join(STATIC, "index.html"),
+        headers={"Cache-Control": "no-cache"},
+    )
 
 
 @app.get("/api/status")
