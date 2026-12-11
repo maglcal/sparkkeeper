@@ -295,9 +295,11 @@ def block_resources(page, *, images: bool = False, third_party_docs: bool = Fals
     Chromium 渲染进程拖到假死——page.goto 之后所有协议调用全部挂起，
     请求永远不返回。会话列表/私信只需要文字和头像，视频一律掐掉。
 
-    images=True 用于抓取/发送场景：抖音首页封面图请求量极大，拦掉能明显
+    images=True 用于抓取场景：抖音首页封面图请求量极大，拦掉能明显
     降低渲染内存。只 abort 网络请求，`img.src` 属性仍然可读，所以火花图标
     （靠 src 里是否含 gray 判断熄灭）的识别不受影响。
+    **发送原生表情必须放行图片**（表情面板缩略图是网络图片，拦掉后面板
+    全是裂图、点击无效）——douyin_worker 按消息类型传 block_images=False。
     登录页也传 True（2026-12-07 起）：二维码是 data: URL 内嵌，不走网络，
     实测全拦后码照常出现可扫；旧注释"登录页必须拦图片会拦掉二维码"是错的。
 
@@ -1117,6 +1119,43 @@ def _open_sticker_panel(page, *, wait_ms: int = 3000) -> bool:
     return False
 
 
+def _sticker_thumbs(page) -> tuple[int, int]:
+    """当前表情面板的缩略图加载情况 (loaded, total)；取不到面板返回 (0, 0)。"""
+    panel = _sticker_panel(page)
+    if panel is None:
+        return 0, 0
+    try:
+        loaded, total = panel.evaluate(
+            """el => {
+                const imgs = [...el.querySelectorAll('img')];
+                return [imgs.filter(i => i.complete && i.naturalWidth > 0).length,
+                        imgs.length];
+            }"""
+        )
+        return int(loaded), int(total)
+    except Exception:  # noqa: BLE001
+        return 0, 0
+
+
+def _wait_sticker_thumbs(page, *, seconds: float = 8.0) -> tuple[int, int]:
+    """等面板缩略图加载出第一张，超时返回最后采样。
+
+    缩略图是网络图片：图片请求被拦截（SPARKFLOW_BLOCK_IMAGES 默认开）时
+    面板全是裂图，点表情发不出去——2026-12-11 NAS 实锤（同日 7 连败、
+    截图 send-debug-sticker-no-echo-*.jpg 里缩略图全裂）。发送链路已按
+    消息类型放行图片（douyin_worker 传 block_images=False），这里只负责
+    观测取证：加载了打 INFO，0 张打 warning，失败 detail 带统计。
+    """
+    deadline = time.time() + seconds
+    loaded = total = 0
+    while True:
+        loaded, total = _sticker_thumbs(page)
+        if loaded > 0 or time.time() >= deadline:
+            break
+        page.wait_for_timeout(500)
+    return loaded, total
+
+
 # 面板里按名字定位表情项并用 DOM 事件点击。一次 evaluate 完成定位+点击，
 # 返回 dict（不带元素引用）：{clicked, reason?, how?, total?, avail?, src?}
 # 匹配顺序：desc/aria-label/title/alt 精确 → 包含 → 滚动面板重找 → fallback 序号。
@@ -1295,6 +1334,19 @@ def send_sticker(page, friend_name: str, sticker_name: str,
             _debug_shot(page, "no-sticker-panel")
             return False, "none", "找不到表情按钮或表情面板未打开"
 
+        # 先确认缩略图真的加载出来再点：图片被拦时面板全是裂图，点击无效
+        # （2026-12-11 NAS 实锤）。观测不挡路——0 张也继续点，但失败时
+        # detail 里带统计，下次一眼定性，不用再翻截图。
+        thumbs_loaded, thumbs_total = _wait_sticker_thumbs(page)
+        if thumbs_total and not thumbs_loaded:
+            log.warning(
+                "表情面板缩略图 0/%s 加载成功——图片请求疑似被拦截"
+                "（SPARKFLOW_BLOCK_IMAGES 需为 0），点表情大概率无效",
+                thumbs_total,
+            )
+        elif thumbs_total:
+            log.info("表情面板缩略图已加载 %s/%s", thumbs_loaded, thumbs_total)
+
         idx = -1 if fallback_index is None else int(fallback_index)
         result = page.evaluate(_LOCATE_STICKER_JS, [sticker_name, idx])
         if not isinstance(result, dict) or not result.get("clicked"):
@@ -1343,8 +1395,10 @@ def send_sticker(page, friend_name: str, sticker_name: str,
                     pass
 
         _debug_shot(page, "sticker-no-echo")
+        tl, tt = _sticker_thumbs(page)
+        thumb_note = f"，面板缩略图 {tl}/{tt} 已加载" if tt else "，面板读不到缩略图"
         if saw_hit:
-            return False, "none", f"表情气泡出现过但一直未确认稳定（{name}）"
-        return False, "none", f"点表情后 16 秒内未见气泡回显（{name}）"
+            return False, "none", f"表情气泡出现过但一直未确认稳定（{name}{thumb_note}）"
+        return False, "none", f"点表情后 16 秒内未见气泡回显（{name}{thumb_note}）"
     finally:
         _restore_composer(page)

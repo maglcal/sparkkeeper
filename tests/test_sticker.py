@@ -1,13 +1,19 @@
 """原生表情发送：消息选择归一与能力存在性的纯函数回归。
 
-send_sticker 本身要真浏览器 + 真抖音页面，不在单测范围；
-这里锁住 worker 侧的分发逻辑（payload.sticker > payload.text > 消息池）
-以及 client 侧关键入口确实存在，防止后续重构把表情链路弄丢。
+send_sticker 的真页面链路要真浏览器 + 真抖音页面，不在单测范围；这里锁住：
+  - worker 侧的分发逻辑（payload.sticker > payload.text > 消息池）；
+  - client 侧关键入口确实存在，防止后续重构把表情链路弄丢；
+  - 图片放行参数（2026-12-11 事故：图片拦截 → 面板全裂 → 同日 7 连败）；
+  - 缩略图观测助手与失败 detail 的取证统计（定性抓手，不能丢）。
 """
 from __future__ import annotations
 
+from contextlib import ExitStack
+from unittest.mock import patch
+
 from core.douyin import client
-from core.models import Target
+from core.models import Account, Target
+from core.workers import douyin_worker as DW
 from core.workers.douyin_worker import DouyinWorker, _as_message
 
 
@@ -80,3 +86,148 @@ def test_locate_sticker_js_is_nontrivial():
     assert "dispatchEvent" in js       # DOM 事件驱动（Xvfb 里鼠标不可靠）
     assert "fallbackIndex" in js       # 序号兜底
     assert "scrollTop" in js           # 虚拟渲染滚动重找
+
+
+# ------------------------------------------------- 图片放行（2026-12-11 事故）
+def _run_worker_send(payload: dict):
+    """跑一次 DouyinWorker.send，返回 (result, open_im 的调用参数)。"""
+    captured: dict = {}
+
+    def fake_open_im(page, *, wait_ms=None, block_images=None):
+        captured["block_images"] = block_images
+        return client.LoginState("logged_in", "ok")
+
+    class _Ctx:
+        pages = [object()]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(DW, "open_browser", lambda *a, **k: _Ctx()))
+        stack.enter_context(patch.object(DW, "profile_ready", lambda *a, **k: True))
+        stack.enter_context(patch.object(client, "open_im", fake_open_im))
+        stack.enter_context(patch.object(client, "read_streak", lambda *a, **k: None))
+        stack.enter_context(
+            patch.object(client, "send_sticker",
+                         lambda *a, **k: (True, "page_echo", "ok")))
+        stack.enter_context(
+            patch.object(client, "send_message",
+                         lambda *a, **k: (True, "page_echo", "ok")))
+        worker = DW.DouyinWorker(options={})
+        result = worker.send(
+            Account(id="acc", label="acc", worker="douyin"),
+            Target(id="dy-t", label="好友", payload=payload),
+        )
+    return result, captured
+
+
+def test_worker_sticker_send_allows_images():
+    """表情面板缩略图是网络图片：发表情必须放行图片（拦截=面板全裂=发不出）。"""
+    result, cap = _run_worker_send({"friend": "x", "sticker": "续火花"})
+    assert result.ok, result.detail
+    assert cap["block_images"] is False
+
+
+def test_worker_text_send_keeps_images_blocked():
+    """文字通道用不到图片，维持默认拦截省渲染内存。"""
+    result, cap = _run_worker_send({"friend": "x", "text": "在"})
+    assert result.ok, result.detail
+    assert cap["block_images"] is True
+
+
+# ------------------------------------------------------ 缩略图观测助手
+class _FakePanel:
+    """假表情面板：evaluate 按次序返回预设的 [loaded, total]。"""
+
+    def __init__(self, samples):
+        self._samples = list(samples)
+        self.calls = 0
+
+    def evaluate(self, js):
+        i = min(self.calls, len(self._samples) - 1)
+        self.calls += 1
+        return self._samples[i]
+
+
+class _ThumbPage:
+    def __init__(self):
+        self.waits = 0
+
+    def wait_for_timeout(self, ms):
+        self.waits += 1
+
+
+def test_sticker_thumbs_without_panel_is_zero():
+    with patch.object(client, "_sticker_panel", return_value=None):
+        assert client._sticker_thumbs(object()) == (0, 0)
+
+
+def test_wait_sticker_thumbs_stops_after_first_load():
+    panel = _FakePanel([[0, 24], [3, 24]])
+    page = _ThumbPage()
+    with patch.object(client, "_sticker_panel", return_value=panel):
+        assert client._wait_sticker_thumbs(page, seconds=30) == (3, 24)
+    assert page.waits >= 1
+
+
+def test_wait_sticker_thumbs_timeout_returns_last_sample():
+    panel = _FakePanel([[0, 24]])
+    page = _ThumbPage()
+    with patch.object(client, "_sticker_panel", return_value=panel):
+        assert client._wait_sticker_thumbs(page, seconds=0) == (0, 24)
+    assert page.waits == 0
+
+
+# ------------------------------------------------------ 失败 detail 取证契约
+def test_send_sticker_failure_detail_carries_thumb_stats():
+    """失败 detail 必须带面板缩略图统计——2026-12-11 事故的定性抓手。"""
+    clock = {"t": 1000.0}
+
+    class _FakeTime:
+        @staticmethod
+        def time():
+            return clock["t"]
+
+    class _Box:
+        def evaluate(self, js, arg=None):
+            return True
+
+    class _Page:
+        def wait_for_timeout(self, ms):
+            clock["t"] += ms / 1000.0
+
+        def evaluate(self, js, arg=None):
+            if arg is not None:  # _LOCATE_STICKER_JS：定位+点击
+                return {"clicked": True, "how": "exact", "total": 24, "avail": []}
+            return "DIV | | fake | "  # 失败现场 activeElement 取证
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(client, "time", _FakeTime))
+        stack.enter_context(
+            patch.object(client, "find_conversation",
+                         lambda page, name: (object(), name)))
+        stack.enter_context(patch.object(client, "_open_chat", lambda *a: True))
+        stack.enter_context(
+            patch.object(client, "_chat_title", lambda page: "丶许诺"))
+        stack.enter_context(patch.object(client, "_find_input", lambda page: _Box()))
+        stack.enter_context(
+            patch.object(client, "_bubbles", lambda page, limit=12: []))
+        stack.enter_context(
+            patch.object(client, "_open_sticker_panel", lambda page: True))
+        stack.enter_context(
+            patch.object(client, "_wait_sticker_thumbs", lambda page: (0, 24)))
+        stack.enter_context(
+            patch.object(client, "_sticker_thumbs", lambda page: (0, 24)))
+        stack.enter_context(patch.object(client, "_debug_shot", lambda *a: None))
+        stack.enter_context(
+            patch.object(client, "_restore_composer", lambda page: None))
+        ok, evidence, detail = client.send_sticker(_Page(), "丶许诺", "续火花")
+
+    assert not ok
+    assert evidence == "none"
+    assert "16 秒内未见气泡回显" in detail
+    assert "面板缩略图 0/24 已加载" in detail

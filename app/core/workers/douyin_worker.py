@@ -82,7 +82,11 @@ class DouyinWorker(Worker):
             with open_browser(account.id, headless=False) as ctx:
                 page = ctx.pages[0] if ctx.pages else ctx.new_page()
 
-                state = client.open_im(page)
+                # 表情面板缩略图是网络图片：图片拦截（默认开）下面板全是
+                # 裂图，点表情发不出去（2026-12-11 NAS 实锤，7 连败 +
+                # 截图缩略图全裂）。文字通道用不到图片，维持拦截省渲染内存。
+                state = client.open_im(
+                    page, block_images=(msg["type"] != "sticker"))
                 if state.state != "logged_in":
                     return SendResult(False, "none", f"登录态不可用：{state.detail}")
 
