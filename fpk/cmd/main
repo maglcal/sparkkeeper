@@ -2,6 +2,15 @@
 
 FILE_PATH="${TRIM_APPDEST}/docker/docker-compose.yaml"
 CONTAINER_NAME="sparkkeeper"
+DOCKER_SOCK="/var/run/docker.sock"
+# 开机自启竞态修复：fnOS 应用中心会在 docker daemon 就绪前发起自动启动
+# （2026-12-12 实测：03:04 开机、03:05:20 抢跑、03:07:22 docker 才就绪，晚 122 秒），
+# 此时 compose 直接失败并被应用中心翻译成 "docker not started"，且不重试，
+# 界面停留在"停用"（容器其实由 restart policy 自己拉起了）。
+# strace 实测：start 流程第一个动作就是调本脚本 status，应用中心自己不碰 docker.sock，
+# 所以在 status 里等 docker 就绪即可让后续 compose 成功。
+# 上限 180s；实测应用中心启动操作可容忍 status 阻塞 194s（135s/190s 两轮探针通过）。
+DOCKER_WAIT_SECONDS=180
 
 is_docker_running () {
     if [ ! -f "$FILE_PATH" ]; then
@@ -10,6 +19,19 @@ is_docker_running () {
     docker inspect "$CONTAINER_NAME" >/dev/null 2>&1 || return 1
     RUNNING=$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null)
     [ "$RUNNING" = "true" ]
+}
+
+wait_for_docker () {
+    # docker.sock 由 daemon 启动时创建，/run 是 tmpfs 开机必清，不存在即 daemon 未就绪
+    local waited=0
+    while [ ! -S "$DOCKER_SOCK" ]; do
+        if [ "$waited" -ge "$DOCKER_WAIT_SECONDS" ]; then
+            return 1
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    return 0
 }
 
 fail_user() {
@@ -21,13 +43,18 @@ fail_user() {
 
 case $1 in
 start)
-    # Docker 应用由 appcenter 依据 compose 拉起，脚本无需 docker run
+    # Docker 应用由 appcenter 依据 compose 拉起，脚本无需 docker run。
+    # 当前固件的 start 流程不调本分支，等待逻辑放在 status；此处一并等待以防后续固件调整。
+    wait_for_docker || true
     exit 0
     ;;
 stop)
+    # 停止路径不等待：关机时等待会拖慢关机
     exit 0
     ;;
 status)
+    # 开机竞态时这里会一直等到 docker 就绪（最长 180s），超时则按"未运行"正常返回
+    wait_for_docker || true
     if is_docker_running; then
         exit 0
     fi
