@@ -16,4 +16,4 @@ ctl_stop              = true
 # 只走统一网关 Unix Socket，不监听任何 TCP 端口，端口检查无对象可查，关掉。
 checkport             = false
 disable_authorization_path = false
-changelog             = 账号管理页移除刷新火花状态按钮（测试包四），刷新入口收敛到火花状态页
+changelog             = 火花状态页加首刷提示：第一次刷新可能读不出好友列表，请多试几次（测试包五）
