@@ -40,6 +40,11 @@ LOGIN_URL_FALLBACK = "https://www.douyin.com/?modal_id=login"
 # （user/self 同样 18 张，但还要额外等入口渲染 8~60 秒再点击）。未登录时
 # 该页不渲染会话列表，自动落回下面的轻入口链，所以它只是加速级不是必经级。
 CHAT_URL = "https://www.douyin.com/chat"
+# /chat 级轮询拍数：2 秒/拍 × 10 拍 = 20 秒上限，命中即返回。
+# 预算来历（2026-12-16 A/B 对照探针）：渲染基准 6.9~8.7 秒（放行/拦截两组
+# 实测），首轮生产固定 6+5=11 秒贴着上限、波动超时就 miss 降级——改为
+# 轮询后期望 ~9 秒命中返回（比固定两拍还早），真不出才等满 20 秒降级。
+CHAT_POLL_ROUNDS = 10
 
 IM_ENTRY = '[data-e2e="im-entry"]'
 # 抖音 2026-12 改版（NAS 现场 2026-12-08 取证）：部分 profile 顶栏私信入口的
@@ -376,9 +381,10 @@ def open_im(page, *, wait_ms: int = OPEN_IM_WAIT_MS, block_images: bool | None =
     入口链（2026-12-16 起，/chat 直达为首选）：
     0. 首选 CHAT_URL（/chat 整页 IM）——登录态下会话列表就是页面本体，
        不用找私信入口、不用点击浮层，慢机上省掉入口渲染 8~60 秒的波动
-       （2026-12-16 NAS 实测：7.5 秒出 12 项会话，图片 18 张与 user/self
-       同档）。detect_login 报 logged_in/need_login 都直接返回；unknown
-       （渲染慢/页面改版）降级到下面的轻入口链，最坏只多一次导航。
+       （2026-12-16 NAS 实测：渲染基准 6.9~8.7 秒出 12 项会话）。进来后
+       每 2 秒 detect 一拍、上限 CHAT_POLL_ROUNDS 拍（20 秒），命中即返回；
+       报 logged_in/need_login 都直接返回，全部 unknown（渲染慢/页面改版）
+       才降级到下面的轻入口链，最坏只多一次导航。
     1. LOGIN_URL（user/self）——轻页面，登录态下顶栏挂着私信入口
        [data-e2e="im-entry"]，找到后点击开浮层。
     2. 轻入口 40 秒（20 轮）没渲染出私信入口 → 回退推荐首页 HOME_URL
@@ -537,26 +543,30 @@ def open_im(page, *, wait_ms: int = OPEN_IM_WAIT_MS, block_images: bool | None =
 
     # 一级：/chat 整页 IM 直达（2026-12-16 探针 v11 实测）。登录态下会话
     # 列表就是页面本体，不用找 im-entry、不用点浮层——绕开慢机上入口渲染
-    # 8~60 秒的波动。只等两拍（6+5 秒）：这级是加速器不是主链，渲染慢
-    # 直接降级老链路，不在这里空转 40 秒。
-    # logged_in/need_login 都是明确结论直接返回；unknown 才往下走。
+    # 8~60 秒的波动。每 2 秒一拍轮询（CHAT_POLL_ROUNDS 拍 = 20 秒上限），
+    # 命中即返回；这级是加速器不是主链，渲染慢直接降级老链路，不空转 40 秒。
+    # 首轮生产固定 6+5 秒两拍贴着实测基准（6.9~8.7 秒）上限，波动超时即
+    # miss——2026-12-16 17:28 日志实锤，故改轮询。
+    # logged_in/need_login 都是明确结论直接返回；unknown 才继续下一拍。
     try:
         log.info("打开抖音页面 %s（/chat 直达）", CHAT_URL)
         block_resources(page, images=block_images, third_party_docs=False)
         page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=45000)
-        page.wait_for_timeout(6000)
-        state = detect_login(page)
-        if state.state == "logged_in":
-            log.info("/chat 直达命中会话列表（%s）", state.detail)
-            return state
-        if state.state == "need_login":
-            return state
-        # 会话列表接口偶发慢：再等一拍
-        page.wait_for_timeout(5000)
-        state = detect_login(page)
-        if state.state in ("logged_in", "need_login"):
-            log.info("/chat 直达命中会话列表（第二拍）")
-            return state
+        state = LoginState("unknown", "/chat 尚未轮询")
+        for _ in range(CHAT_POLL_ROUNDS):
+            page.wait_for_timeout(2000)
+            state = detect_login(page)
+            if state.state == "logged_in":
+                log.info("/chat 直达命中会话列表（%s）", state.detail)
+                return state
+            if state.state == "need_login":
+                return state
+        # 拍数耗尽仍 unknown：留现场取证再降级（entry/conv 计数、页面文字、
+        # iframe 一次打进日志），下次定位不用再猜页面渲染成了什么样
+        try:
+            _im_scene(page, "chat-no-conv")
+        except Exception:  # noqa: BLE001
+            pass  # 取证是尽力而为，绝不挡降级
         log.info("/chat 未出会话（%s），降级轻入口链", state.detail)
     except Exception as exc:  # noqa: BLE001
         # 导航超时/页面改版都算这级失败，老链路原样保底，不会更差
