@@ -106,6 +106,21 @@ def test_missing_token_fails_closed_even_for_private_client(env, monkeypatch):
         assert c.get("/static/app.js").status_code == 401
 
 
+def test_static_assets_send_no_cache(client):
+    """静态 CSS/JS 必须每次回源验证（2026-12-16 测试包六现场）。
+
+    index.html 有 no-cache、style.css 没有：升级后 WebView 里 HTML 是新的、
+    CSS 还是缓存的旧版，新加的 .h2-slot 竖排规则不生效，刷新按钮和提示
+    挤在同一行。StaticFiles 默认不发 Cache-Control，必须显式补上。
+    """
+    for path in ("/static/style.css", "/static/app.js"):
+        r = client.get(path, headers=AUTH)
+        assert r.status_code == 200, path
+        assert r.headers.get("Cache-Control") == "no-cache", (
+            f"{path} 缺 Cache-Control: no-cache，浏览器会按启发式缓存旧文件"
+        )
+
+
 def test_gateway_admin_can_use_prefixed_api(env, monkeypatch):
     from fastapi.testclient import TestClient
 

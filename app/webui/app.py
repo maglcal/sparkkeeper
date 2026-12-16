@@ -249,7 +249,25 @@ def _execute_run_job(job_id: str, force: bool) -> None:
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(BASE, "static")
-app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+class _NoCacheStatic(StaticFiles):
+    """静态 CSS/JS 同样要求每次回源验证（2026-12-16 测试包六现场）。
+
+    index.html 早就带了 no-cache（见下方 / 的 FileResponse），但 style.css/
+    app.js 走 StaticFiles 默认头、没有 Cache-Control——浏览器按启发式缓存，
+    升级后 HTML 是新的、CSS 还是旧的：新加的 .h2-slot 竖排规则不生效，
+    刷新按钮和提示挤在同一行。带 ETag/Last-Modified，no-cache 只是每次
+    回源验证（未变则 304），代价可忽略。
+    """
+
+    def file_response(self, full_path, stat_result, scope, status_code=200):
+        resp = super().file_response(full_path, stat_result, scope, status_code)
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+
+app.mount("/static", _NoCacheStatic(directory=STATIC), name="static")
 
 AUTH_COOKIE = "sparkflow_auth"
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
