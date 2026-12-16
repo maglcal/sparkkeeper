@@ -32,13 +32,17 @@ HOME_URL = "https://www.douyin.com/jingxuan"
 # 弹层出现 6.2s vs 20.6s、二维码就绪 7.7s vs 22.7s。
 # 旧入口 /?modal_id=login 会重定向到 /jingxuan——弹层压在全站最重的信息流上，
 # 慢机上渲染被抢，码迟迟出不来（2026-12-07 新装飞牛 180 秒取不到码的嫌疑之一）。
+# 2026-12-16 起登录链首选换成 CHAT_URL（探针实测更快），user/self 降为第 1 级
+# 兜底；open_im 轻入口链里它仍是 /chat 之后的第 1 级，两处用途不变。
 LOGIN_URL = "https://www.douyin.com/user/self?from_tab_name=main&showTab=recommend"
-# 旧 deep-link 保留兜底：user/self 弹层没开时再试它（它自己也会点右上角登录按钮）
+# 旧 deep-link 保留兜底：自动弹层入口都没开时再试它（它自己也会点右上角登录按钮）
 LOGIN_URL_FALLBACK = "https://www.douyin.com/?modal_id=login"
 # /chat 整页 IM（2026-12-16 探针 v11 实测）：登录态下会话列表就是页面本体，
 # 不需要找 im-entry、不需要点浮层——实测 12 项会话 / 7.5 秒渲染 / 18 张图
 # （user/self 同样 18 张，但还要额外等入口渲染 8~60 秒再点击）。未登录时
 # 该页不渲染会话列表，自动落回下面的轻入口链，所以它只是加速级不是必经级。
+# 同日登录页三段对照探针：/chat 未登录自动弹层 7.0s + 二维码 2.0s（同轮
+# user/self 9.0s、deep-link 6.0s）→ 兼作登录链首选，扫码落地即会话列表。
 CHAT_URL = "https://www.douyin.com/chat"
 # /chat 级轮询拍数：2 秒/拍 × 10 拍 = 20 秒上限，命中即返回。
 # 预算来历（2026-12-16 A/B 对照探针）：渲染基准 6.9~8.7 秒（放行/拦截两组

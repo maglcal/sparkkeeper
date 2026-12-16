@@ -59,9 +59,11 @@ SCAN_HINTS = ("已扫码", "扫码成功", "扫描成功", "已扫描", "请在�
 # 登录弹层各级入口的最长轮询观察时间（秒）。弹层不是"点了立刻出"，必须轮询等：
 # 2026-12-07 有头实测 user/self 自动弹层 4.9~6.2s、旧 deep-link 重定向到
 # /jingxuan 后弹层 20s+、点右上角登录按钮后 3~5s；慢机（fnOS 容器）导航本身
-# 就要 15~22 秒。旧版每级固定等 2.5 秒查一次就判死、立刻换级，NAS 上三级
+# 就要 15~22 秒。2026-12-16 容器探针三段对照实测 /chat 未登录自动弹层 7.0s
+# + 二维码 2.0s（同轮 user/self 9.0s、deep-link 6.0s），/chat 升为首选。
+# 旧版每级固定等 2.5 秒查一次就判死、立刻换级，NAS 上三级
 # 全误判（日志 20:26:45~20:27:03 全是"没弹层"），码始终出不来。
-DIALOG_AUTO_WAIT_S = 20       # 首选 user/self，等自动弹层
+DIALOG_AUTO_WAIT_S = 20       # 首选 /chat（user/self 兜底同用），等自动弹层
 DIALOG_DEEPLINK_WAIT_S = 35   # 旧 deep-link（含重定向 + 弹层渲染）
 DIALOG_CLICK_WAIT_S = 12      # 点登录按钮后等弹层
 
@@ -349,26 +351,39 @@ class LoginSession:
     def _open_login_dialog(self, page) -> None:
         """打开登录弹窗（每级入口轮询等够，见 _wait_dialog）。
 
-        首选 user/self（2026-12-07 实测最轻：未登录时自动弹层，6.2 秒）；
-        没弹再回退旧 deep-link `/?modal_id=login`；再不行点右上角登录按钮
-        （首页内容没加载完时点击经常不弹窗，这是最初二维码一直出不来的原因）。
+        首选 /chat（2026-12-16 容器探针实测：未登录自动弹层 7.0s + 二维码
+        2.0s，同轮快于 user/self 的 9.0s，且扫码落地即会话列表）；没弹依次
+        回退 user/self（老首选，同样自动弹层）、旧 deep-link `/?modal_id=login`；
+        再不行点右上角登录按钮（首页内容没加载完时点击经常不弹窗，这是最初
+        二维码一直出不来的原因）。
         """
         if self._login_dialog_open(page):
             return
         # 已经在首选入口上就别重复 goto：调用方（_wait_qr/_refresh_qr）刚
         # 导航过，再 goto 一次在慢机上白扔 15~22 秒，还会重置页面加载进度。
-        if "user/self" not in (page.url or ""):
-            log.info("登录弹层未开，首选入口 %s", client.LOGIN_URL)
+        if "/chat" not in (page.url or ""):
+            log.info("登录弹层未开，首选入口 %s", client.CHAT_URL)
             try:
-                page.goto(client.LOGIN_URL, wait_until="domcontentloaded", timeout=45000)
+                page.goto(client.CHAT_URL, wait_until="domcontentloaded", timeout=45000)
             except Exception as exc:  # noqa: BLE001
                 log.warning("打开登录页失败：%s", exc)
         if self._wait_dialog(page, DIALOG_AUTO_WAIT_S):
-            log.info("登录弹层已开（首选入口），当前 URL %s", page.url)
+            log.info("登录弹层已开（首选入口 /chat），当前 URL %s", page.url)
             return
 
-        # 兜底 1：旧 deep-link（带 modal 参数直接弹框）
-        log.info("首选入口 %d 秒没弹层（URL %s），回退旧 deep-link",
+        # 兜底 1：user/self（老首选，未登录是登录墙，同样自动弹层）
+        log.info("首选入口 /chat %d 秒没弹层（URL %s），回退 user/self",
+                 DIALOG_AUTO_WAIT_S, page.url)
+        try:
+            page.goto(client.LOGIN_URL, wait_until="domcontentloaded", timeout=45000)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("打开 user/self 失败：%s", exc)
+        if self._wait_dialog(page, DIALOG_AUTO_WAIT_S):
+            log.info("登录弹层已开（user/self 兜底），当前 URL %s", page.url)
+            return
+
+        # 兜底 2：旧 deep-link（带 modal 参数直接弹框）
+        log.info("user/self %d 秒也没弹层（URL %s），回退旧 deep-link",
                  DIALOG_AUTO_WAIT_S, page.url)
         try:
             page.goto(client.LOGIN_URL_FALLBACK, wait_until="domcontentloaded", timeout=45000)
@@ -378,7 +393,7 @@ class LoginSession:
             log.info("登录弹层已开（旧 deep-link 兜底），当前 URL %s", page.url)
             return
 
-        # 兜底 2：点右上角「登录」按钮（user/self 上实测在 (1176, 9)）
+        # 兜底 3：点右上角「登录」按钮（user/self 上实测在 (1176, 9)）
         log.info("旧 deep-link %d 秒也没弹层（URL %s），改点登录按钮",
                  DIALOG_DEEPLINK_WAIT_S, page.url)
         for sel in ('[data-e2e="login-button"]', 'button:has-text("登录")', client.IM_ENTRY):
@@ -394,7 +409,7 @@ class LoginSession:
                 log.info("点击 %s 失败：%s", sel, type(exc).__name__)
             if self._cancelled:
                 return
-        log.warning("三级入口都没开出登录弹层（最终 URL %s）", page.url)
+        log.warning("四级入口都没开出登录弹层（最终 URL %s）", page.url)
 
     def _dump_debug(self, page, tag: str) -> None:
         """失败时留一张现场截图。
@@ -1669,7 +1684,7 @@ class LoginSession:
                          self.attempts, page.url)
             open_rounds = 0
             try:
-                page.goto(client.LOGIN_URL, wait_until="domcontentloaded", timeout=45000)
+                page.goto(client.CHAT_URL, wait_until="domcontentloaded", timeout=45000)
                 page.wait_for_timeout(2000)
                 self._open_login_dialog(page)
             except Exception as exc:  # noqa: BLE001
@@ -1693,7 +1708,7 @@ class LoginSession:
         log.info("换码：重载登录页（旧码已展示 %s 秒）",
                  int(time.time() - (self.qr_at or self.started_at)))
         try:
-            page.goto(client.LOGIN_URL, wait_until="domcontentloaded", timeout=45000)
+            page.goto(client.CHAT_URL, wait_until="domcontentloaded", timeout=45000)
         except Exception as exc:  # noqa: BLE001
             if self._cancelled:
                 raise  # 浏览器被 cancel 杀了，交外层安静收尾
@@ -1733,11 +1748,12 @@ class LoginSession:
                     self._finish("ok", f"已有登录态，无需扫码（{profile_dir(self.account_id)}）")
                     return
 
-                # 直接进登录入口（user/self 未登录自动弹登录框），不走"先开首页
-                # 再点消息入口"：首页内容未加载完时点击经常不弹窗，二维码就一直
-                # 出不来；且首页是全站最重的页面，弹层压在它上面码被渲染拖死。
+                # 直接进登录入口（/chat 未登录自动弹登录框，2026-12-16 探针
+                # 实测 7 秒），不走"先开首页再点消息入口"：首页内容未加载完时
+                # 点击经常不弹窗，二维码就一直出不来；且首页是全站最重的页面，
+                # 弹层压在它上面码被渲染拖死。
                 try:
-                    page.goto(client.LOGIN_URL, wait_until="domcontentloaded", timeout=45000)
+                    page.goto(client.CHAT_URL, wait_until="domcontentloaded", timeout=45000)
                     page.wait_for_timeout(2500)
                 except Exception as exc:  # noqa: BLE001
                     if self._cancelled:

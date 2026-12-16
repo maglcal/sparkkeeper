@@ -190,16 +190,32 @@ class TestDialogWait(unittest.TestCase):
         self.assertGreaterEqual(L.DIALOG_CLICK_WAIT_S, 10)
 
     def test_no_duplicate_goto_when_already_on_entry(self):
-        # _wait_qr 重载后已停在 user/self，_open_login_dialog 再 goto 一次
-        # 在慢机上白扔 15~22 秒（NAS 日志实锤）
+        # _wait_qr 重载后已停在 /chat（2026-12-16 起登录链首选），
+        # _open_login_dialog 再 goto 一次在慢机上白扔 15~22 秒（NAS 日志实锤）
         from core.douyin import client
 
         sess = L.LoginSession("unit-test")
-        page = _FakePage(url=client.LOGIN_URL)
+        page = _FakePage(url=client.CHAT_URL)
         with patch.object(sess, "_wait_dialog", return_value=True) as wd:
             sess._open_login_dialog(page)
         self.assertEqual(page.gotos, [], "已在首选入口上不许重复 goto")
         wd.assert_called_once()
+
+    def test_fallback_order_chat_then_user_self_then_deeplink(self):
+        # 降级顺序合同（2026-12-16 三段对照探针后改链）：
+        # /chat 首选（7.0s 自动弹层实测）→ user/self → 旧 deep-link → 点按钮。
+        # 顺序错了就回不到实测更快的入口，慢机上白白多等一轮。
+        from core.douyin import client
+
+        sess = L.LoginSession("unit-test")
+        page = _FakePage(url="about:blank")
+        with patch.object(sess, "_wait_dialog", return_value=False):
+            sess._open_login_dialog(page)  # 点按钮级：locator 抛错被内联捕获
+        self.assertEqual(
+            page.gotos,
+            [client.CHAT_URL, client.LOGIN_URL, client.LOGIN_URL_FALLBACK],
+            "降级顺序必须是 /chat → user/self → deep-link",
+        )
 
 
 class TestCancelKillsBrowser(unittest.TestCase):
