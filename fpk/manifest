@@ -16,4 +16,4 @@ ctl_stop              = true
 # 只走统一网关 Unix Socket，不监听任何 TCP 端口，端口检查无对象可查，关掉。
 checkport             = false
 disable_authorization_path = false
-changelog             = 私信直达修正: /chat等待从固定两拍11秒改20秒轮询(2秒/拍×10,命中即返回,期望约9秒比旧版还快),真机17:28实锤11秒贴渲染基准6.9~8.7秒上限波动即miss;降级前补页面现场取证,全量310测试全绿
+changelog             = 登录扫码提速：/chat 升为登录首选入口（测试包三），实测弹层 7 秒快于老入口
