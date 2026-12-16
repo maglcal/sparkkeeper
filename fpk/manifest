@@ -16,4 +16,4 @@ ctl_stop              = true
 # 只走统一网关 Unix Socket，不监听任何 TCP 端口，端口检查无对象可查，关掉。
 checkport             = false
 disable_authorization_path = false
-changelog             = 火花状态页加首刷提示：第一次刷新可能读不出好友列表，请多试几次（测试包五）
+changelog             = 首刷提示挪到刷新按钮正下方右对齐（测试包六），提示内容不变
