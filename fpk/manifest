@@ -16,4 +16,4 @@ ctl_stop              = true
 # 只走统一网关 Unix Socket，不监听任何 TCP 端口，端口检查无对象可查，关掉。
 checkport             = false
 disable_authorization_path = false
-changelog             = 开机自动停用修复：入口脚本 status 等待 docker 就绪（上限180秒），根治开机时应用中心抢跑 docker 未就绪导致的假停用
+changelog             = 私信秒开：新增 /chat 直达入口一级(登录态会话列表整页,实测7.3秒出12会话,免入口渲染8~60秒等待),未命中自动降级原轻入口链;发表情按钮/面板/聊天标题选择器兼容新版私信页结构,老版候选保留
