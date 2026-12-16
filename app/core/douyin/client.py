@@ -35,6 +35,11 @@ HOME_URL = "https://www.douyin.com/jingxuan"
 LOGIN_URL = "https://www.douyin.com/user/self?from_tab_name=main&showTab=recommend"
 # 旧 deep-link 保留兜底：user/self 弹层没开时再试它（它自己也会点右上角登录按钮）
 LOGIN_URL_FALLBACK = "https://www.douyin.com/?modal_id=login"
+# /chat 整页 IM（2026-12-16 探针 v11 实测）：登录态下会话列表就是页面本体，
+# 不需要找 im-entry、不需要点浮层——实测 12 项会话 / 7.5 秒渲染 / 18 张图
+# （user/self 同样 18 张，但还要额外等入口渲染 8~60 秒再点击）。未登录时
+# 该页不渲染会话列表，自动落回下面的轻入口链，所以它只是加速级不是必经级。
+CHAT_URL = "https://www.douyin.com/chat"
 
 IM_ENTRY = '[data-e2e="im-entry"]'
 # 抖音 2026-12 改版（NAS 现场 2026-12-08 取证）：部分 profile 顶栏私信入口的
@@ -366,12 +371,16 @@ _block_heavy_media = block_media
 
 
 def open_im(page, *, wait_ms: int = OPEN_IM_WAIT_MS, block_images: bool | None = None) -> LoginState:
-    """打开轻入口并点开私信浮层。返回登录状态。
+    """打开会话列表。返回登录状态。
 
-    入口链（2026-12-07 起，与登录同一套思路）：
-    1. 首选 LOGIN_URL（user/self）——登录页实测的轻页面，图片请求 18 vs
-       推荐首页的 72，慢机上渲染省一大截；登录态下它是个人主页，顶栏同样
-       挂着私信入口 [data-e2e="im-entry"]。
+    入口链（2026-12-16 起，/chat 直达为首选）：
+    0. 首选 CHAT_URL（/chat 整页 IM）——登录态下会话列表就是页面本体，
+       不用找私信入口、不用点击浮层，慢机上省掉入口渲染 8~60 秒的波动
+       （2026-12-16 NAS 实测：7.5 秒出 12 项会话，图片 18 张与 user/self
+       同档）。detect_login 报 logged_in/need_login 都直接返回；unknown
+       （渲染慢/页面改版）降级到下面的轻入口链，最坏只多一次导航。
+    1. LOGIN_URL（user/self）——轻页面，登录态下顶栏挂着私信入口
+       [data-e2e="im-entry"]，找到后点击开浮层。
     2. 轻入口 40 秒（20 轮）没渲染出私信入口 → 回退推荐首页 HOME_URL
        （旧行为保底，最坏只比以前多一次轻页面导航，不会更差）。
        轮询预算与首页同档：2026-12-07 NAS 日志实锤 8 轮（16 秒）不够——
@@ -525,6 +534,33 @@ def open_im(page, *, wait_ms: int = OPEN_IM_WAIT_MS, block_images: bool | None =
             # "登录组件被拦/页面重定向"和"接口慢"，不再只丢一句空话。
             _im_scene(page, f"clicked-no-conv:{url}")
         return state
+
+    # 一级：/chat 整页 IM 直达（2026-12-16 探针 v11 实测）。登录态下会话
+    # 列表就是页面本体，不用找 im-entry、不用点浮层——绕开慢机上入口渲染
+    # 8~60 秒的波动。只等两拍（6+5 秒）：这级是加速器不是主链，渲染慢
+    # 直接降级老链路，不在这里空转 40 秒。
+    # logged_in/need_login 都是明确结论直接返回；unknown 才往下走。
+    try:
+        log.info("打开抖音页面 %s（/chat 直达）", CHAT_URL)
+        block_resources(page, images=block_images, third_party_docs=False)
+        page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=45000)
+        page.wait_for_timeout(6000)
+        state = detect_login(page)
+        if state.state == "logged_in":
+            log.info("/chat 直达命中会话列表（%s）", state.detail)
+            return state
+        if state.state == "need_login":
+            return state
+        # 会话列表接口偶发慢：再等一拍
+        page.wait_for_timeout(5000)
+        state = detect_login(page)
+        if state.state in ("logged_in", "need_login"):
+            log.info("/chat 直达命中会话列表（第二拍）")
+            return state
+        log.info("/chat 未出会话（%s），降级轻入口链", state.detail)
+    except Exception as exc:  # noqa: BLE001
+        # 导航超时/页面改版都算这级失败，老链路原样保底，不会更差
+        log.warning("/chat 直达失败（%s），降级轻入口链", type(exc).__name__)
 
     # 轻入口给 20 轮（约 40 秒 + 6 秒首等），与首页同预算：登录态个人主页
     # 顶栏入口渲染理论上比推荐首页快，但 2026-12-07 NAS 实测 8 轮（16 秒）
@@ -786,15 +822,30 @@ def _chat_title(page) -> str:
 
     昵称在 StackLayoutStackChatHeadertitle，不在 StackLayoutStackTitleBar 里
     ——后者只有「消息（N）」这个列表标题，取错会把自己吓一跳。
+
+    /chat 整页 IM（2026-12-16 探针 v11）没有 im-dialog，标题在
+    RightPanelHeadertitle（实测 innerText 首行=好友昵称「丶许诺」）。
+    两处都取不到返回 ''，调用方（send_message/send_sticker）按
+    `if title and ...` 跳过校验——取不到昵称不拦发送，只失去发错人保护。
     """
     try:
         return page.evaluate(
             """() => {
+            const firstLine = (n) => (n.innerText || '').trim().split('\\n')[0] || '';
             const dlg = document.querySelector('[data-e2e="im-dialog"]');
-            if (!dlg) return '';
-            const nodes = [...dlg.querySelectorAll('[class*="ChatHeader"][class*="title"]')];
-            for (const n of nodes.reverse()) {   // 由内向外，取最里层
-                const t = (n.innerText || '').trim().split('\\n')[0];
+            if (dlg) {
+                const nodes = [...dlg.querySelectorAll('[class*="ChatHeader"][class*="title"]')];
+                for (const n of nodes.reverse()) {   // 由内向外，取最里层
+                    const t = firstLine(n);
+                    if (t) return t;
+                }
+            }
+            // /chat 整页 IM：RightPanelHeadertitle（可能命中 titleContainer
+            // 等多个同前缀节点，取第一个有文本的）
+            const alts = [...document.querySelectorAll(
+                '[class*="RightPanelHeader"][class*="title"]')];
+            for (const n of alts) {
+                const t = firstLine(n);
                 if (t) return t;
             }
             return '';
@@ -865,12 +916,20 @@ INPUT_SELECTORS = (
 
 # 表情按钮 / 表情面板候选：抖音压缩类名随版本变，按特征列多候选逐个试
 # （思路参考 douyin-auto-fire，选择器自行整理不照抄——它的类名同样会被抖音改掉）
+# 2026-12-16 分两段：前段 im-dialog 前缀服务私信浮层（老链路）；后段
+# /chat 整页 IM 候选（探针 v11 实测）——/chat 没有 im-dialog 容器，按钮
+# svg.messageMsgInputiconAction 挂在 [data-e2e="msg-input"] 内（祖先链
+# msg-input > inputColumn > inputRow > inputAction > svg），面板
+# componentsemojiemojiPanel 挂在 semi-modal-body 下、点开前 DOM 零副本。
 STICKER_BUTTONS = (
     '[data-e2e="im-dialog"] [class*="MsgInput"][class*="iconAction"]',
     '[data-e2e="im-dialog"] button[aria-label*="表情"]',
     '[data-e2e="im-dialog"] [role="button"][aria-label*="表情"]',
     '[data-e2e="im-dialog"] [title*="表情"]',
     '[data-e2e="im-dialog"] [class*="emoji"][class*="Action"]',
+    # /chat 整页 IM（按钮在 msg-input 内，作用域天然限死不会点错）
+    '[data-e2e="msg-input"] [class*="MsgInput"][class*="iconAction"]',
+    '[data-e2e="msg-input"] [class*="emoji"][class*="Action"]',
 )
 STICKER_PANELS = (
     '[data-e2e="im-dialog"] [class*="emojiPanel"]',
@@ -878,6 +937,8 @@ STICKER_PANELS = (
     '[data-e2e="im-dialog"] [class*="emoji"][class*="Panel"]',
     '[data-e2e="im-dialog"] [class*="stickerPanel"]',
     '[data-e2e="im-dialog"] [class*="StickerPanel"]',
+    # /chat 整页 IM：面板在 semi-modal portal 下（不在 msg-input 内）
+    '.semi-modal [class*="emojiPanel"]',
 )
 
 # 发送按钮候选（2026-12-08 根因修复的兜底）：回车没送达输入框时改点

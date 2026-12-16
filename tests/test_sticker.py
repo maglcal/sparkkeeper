@@ -75,9 +75,19 @@ def test_client_exposes_sticker_entrypoints():
     assert callable(client.send_sticker)
     assert callable(client._open_sticker_panel)
     assert client.STICKER_BUTTONS and client.STICKER_PANELS
-    # 面板/按钮候选都必须限定在私信浮层内，避免点到页面别处的同名元素
-    assert all(s.startswith('[data-e2e="im-dialog"]') for s in client.STICKER_BUTTONS)
-    assert all(s.startswith('[data-e2e="im-dialog"]') for s in client.STICKER_PANELS)
+    # 面板/按钮候选必须限定作用域，避免点到页面别处的同名元素。
+    # 两种合法前缀（2026-12-16 /chat 直达上线）：
+    #   - im-dialog：私信浮层（老链路）
+    #   - msg-input / semi-modal：/chat 整页 IM（无 im-dialog 容器，
+    #     按钮在 msg-input 内、面板在 semi-modal portal 下，探针 v11 实测）
+    assert all(
+        s.startswith('[data-e2e="im-dialog"]') or s.startswith('[data-e2e="msg-input"]')
+        for s in client.STICKER_BUTTONS
+    )
+    assert all(
+        s.startswith('[data-e2e="im-dialog"]') or s.startswith('.semi-modal ')
+        for s in client.STICKER_PANELS
+    )
 
 
 def test_locate_sticker_js_is_nontrivial():

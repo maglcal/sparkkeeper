@@ -1,9 +1,13 @@
-"""私信浮层入口链（2026-12-07）：首选轻页面 user/self，回退推荐首页。
+"""私信入口链（2026-12-16 更新）：首选 /chat 整页 IM，回退轻页面，再回退推荐首页。
 
 背景：open_im 一直 goto 推荐首页 /jingxuan（全站最重：72 张图片请求），
-抓取/发送每次都硬扛信息流渲染。登录页已实测 user/self 轻得多（18 张），
-私信入口是全站顶栏组件，登录态下哪个页面都挂着——所以抓私信也先走
-轻页面，找不到入口再回退首页保底。
+抓取/发送每次都硬扛信息流渲染。2026-12-07 改为首选轻页面 user/self；
+2026-12-16 探针 v11 实测 /chat 整页 IM 更优——登录态下会话列表就是页面
+本体，不用找私信入口、不用点击浮层，7.5 秒出 12 项会话且图片同为 18 张。
+/cchat 只等两拍（6+5 秒）：它是加速级不是主链，渲染慢就降级老链路。
+
+detect_login 调用预算：/chat 级 unknown 时消费 2 次（两拍），之后
+LOGIN/HOME 链与旧版一致。
 """
 import unittest
 from contextlib import ExitStack
@@ -103,41 +107,59 @@ class _OpenImMixin:
 
 
 class TestOpenImEntryChain(_OpenImMixin, unittest.TestCase):
-    def test_light_entry_alone_when_dialog_opens(self):
-        # 轻页面上就能找到私信入口：全程只 goto 一次 user/self，不碰推荐首页
-        page = _FakePage(has_entry=True)
-        st, _ = self._run(page, [_state("unknown"), _state("logged_in")])
-        self.assertEqual(st.state, "logged_in")
-        self.assertEqual(page.gotos, [C.LOGIN_URL])
-
-    def test_logged_in_on_arrival_single_goto(self):
-        # 会话列表直接可见（浮层已开）：一次导航就结束
+    def test_chat_direct_hit_single_goto(self):
+        # /chat 首拍就出会话列表：一次导航结束，不碰轻入口也不碰首页
         page = _FakePage(has_entry=False)
         st, _ = self._run(page, _state("logged_in"))
         self.assertEqual(st.state, "logged_in")
-        self.assertEqual(page.gotos, [C.LOGIN_URL])
+        self.assertEqual(page.gotos, [C.CHAT_URL])
+
+    def test_chat_need_login_returns_immediately(self):
+        # /chat 直接报未登录（登录墙）：明确结论，不浪费后面两级
+        page = _FakePage(has_entry=False)
+        st, _ = self._run(page, _state("need_login"))
+        self.assertEqual(st.state, "need_login")
+        self.assertEqual(page.gotos, [C.CHAT_URL])
+
+    def test_chat_unknown_falls_to_light_entry(self):
+        # /chat 两拍都没出会话（渲染慢/改版）：降级轻入口，轻入口首拍命中
+        page = _FakePage(has_entry=True)
+        st, _ = self._run(page, [_state("unknown"), _state("unknown"),
+                                 _state("logged_in")])
+        self.assertEqual(st.state, "logged_in")
+        self.assertEqual(page.gotos, [C.CHAT_URL, C.LOGIN_URL])
+
+    def test_light_entry_alone_when_dialog_opens(self):
+        # /chat 两拍 unknown + 轻页面找到入口点开浮层：全程不碰推荐首页
+        page = _FakePage(has_entry=True)
+        st, _ = self._run(page, [_state("unknown"), _state("unknown"),
+                                 _state("unknown"), _state("logged_in")])
+        self.assertEqual(st.state, "logged_in")
+        self.assertEqual(page.gotos, [C.CHAT_URL, C.LOGIN_URL])
 
     def test_falls_back_to_home_when_light_entry_has_no_im(self):
         # 轻页面渲染不出私信入口 → 回退推荐首页；首页也 unknown → 重载一次
         page = _FakePage(has_entry=False)
         st, _ = self._run(page, _state("unknown"))
         self.assertEqual(st.state, "unknown")
-        self.assertEqual(page.gotos, [C.LOGIN_URL, C.HOME_URL, C.HOME_URL])
+        self.assertEqual(page.gotos, [C.CHAT_URL, C.LOGIN_URL,
+                                      C.HOME_URL, C.HOME_URL])
 
     def test_light_entry_polls_full_20_rounds_before_fallback(self):
         # 回归护栏（2026-12-07 NAS 日志）：轻入口只给 8 轮（16 秒），慢机上
         # 23:04:10 进 user/self、23:04:48 就被判"没渲染"回退——预算不足误判
         # 和当年"2.5 秒判死弹层"是同一类错误。轻入口必须与首页同档 20 轮。
+        # /chat 级不轮询私信入口（会话列表就是页面本体），poll_rounds 记 0。
         page = _FakePage(has_entry=False)
         self._run(page, _state("unknown"))
-        self.assertEqual(page.poll_rounds, [20, 20, 20])
+        self.assertEqual(page.poll_rounds, [0, 20, 20, 20])
 
     def test_need_login_never_falls_back(self):
-        # 明确未登录：哪级命中都直接返回，不能再浪费一轮首页导航
+        # 明确未登录：哪级命中都直接返回，不能再浪费一轮导航
         page = _FakePage(has_entry=False)
         st, _ = self._run(page, _state("need_login"))
         self.assertEqual(st.state, "need_login")
-        self.assertEqual(page.gotos, [C.LOGIN_URL])
+        self.assertEqual(page.gotos, [C.CHAT_URL])
 
 
 class TestOpenImLoginPrecheck(_OpenImMixin, unittest.TestCase):
@@ -154,18 +176,20 @@ class TestOpenImLoginPrecheck(_OpenImMixin, unittest.TestCase):
 
     def test_clicked_no_conversation_reloads_light_not_home(self):
         # 入口找到并点开、会话列表没出（NAS 日志的真实症状）：重载轻入口，
-        # 不再回退信息流最重的首页白扔 40 秒
+        # 不再回退信息流最重的首页白扔 40 秒。/chat 级两拍 unknown 打头。
         page = _FakePage(has_entry=True, logged_in_cookie=True)
         st, _ = self._run(page, _state("unknown"))
         self.assertEqual(st.state, "unknown")
-        self.assertEqual(page.gotos, [C.LOGIN_URL, C.LOGIN_URL, C.LOGIN_URL])
+        self.assertEqual(page.gotos, [C.CHAT_URL, C.LOGIN_URL,
+                                      C.LOGIN_URL, C.LOGIN_URL])
 
     def test_entry_missing_still_falls_back_to_home(self):
         # 入口确实没渲染（detail 以"私信入口"开头）：保留回退首页的老路径
         page = _FakePage(has_entry=False, logged_in_cookie=True)
         st, _ = self._run(page, _state("unknown"))
         self.assertEqual(st.state, "unknown")
-        self.assertEqual(page.gotos, [C.LOGIN_URL, C.HOME_URL, C.HOME_URL])
+        self.assertEqual(page.gotos, [C.CHAT_URL, C.LOGIN_URL,
+                                      C.HOME_URL, C.HOME_URL])
 
 
 class TestFindImEntryCandidates(unittest.TestCase):
