@@ -147,7 +147,6 @@ function renderAccountPicker() {
     sel.innerHTML = '<option value="">（还没有账号）</option>';
     sel.disabled = true;
     $('#login').disabled = true;
-    $('#streaks').disabled = true;
     $('#streaks2').disabled = true;
     // 新装默认零账号：给一句下一步该干什么，别让用户对着空下拉发呆
     if (!$('#hint').textContent.trim()) {
@@ -159,7 +158,6 @@ function renderAccountPicker() {
   // 有账号时必须把扫码登录一并解锁：空列表分支会把 #login 置灰，若这里不复位，
   // 用户删光账号再新建后按钮仍是灰的，只能刷新页面才能点（v0.2.0-29 修复）。
   $('#login').disabled = false;
-  $('#streaks').disabled = false;
   $('#streaks2').disabled = false;
   // 账号名是用户输入（也可能来自旧配置），必须转义后再拼 HTML：
   // 未转义时把 <img onerror> 当账号名就能在控制台里执行脚本（2026-12-05 实测）
@@ -593,9 +591,9 @@ $('#testNotify').addEventListener('click', async () => {
 });
 
 // ------------------------------------------------------------------ 火花状态
-// 两个入口（账号管理页 / 火花状态页）共用一个刷新流程，按钮状态必须同步，
-// 否则可以同时点两次、起两个抓取任务。
-const streakButtons = () => [$('#streaks'), $('#streaks2')].filter(Boolean);
+// 刷新入口只在火花状态页（2026-12-16 用户要求移除账号管理页的按钮），
+// 过滤 null 是防御：元素被移除后这里不至于抛错。
+const streakButtons = () => [$('#streaks2')].filter(Boolean);
 function setStreakBusy(on) { streakButtons().forEach((b) => { b.disabled = on; }); }
 
 // ---- 抓取进度面板：阶段 + 进度条 + 已用时（用户看不到反馈会以为点击没生效）
