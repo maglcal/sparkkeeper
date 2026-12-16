@@ -16,4 +16,4 @@ ctl_stop              = true
 # 只走统一网关 Unix Socket，不监听任何 TCP 端口，端口检查无对象可查，关掉。
 checkport             = false
 disable_authorization_path = false
-changelog             = 首刷提示挪到刷新按钮正下方右对齐（测试包六），提示内容不变
+changelog             = 静态 CSS/JS 补发 no-cache，根治升级后新旧样式混排错位（测试包七）
