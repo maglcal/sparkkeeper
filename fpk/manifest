@@ -1,5 +1,5 @@
 appname               = sparkkeeper
-version               = 0.1.3
+version               = 0.1.4
 display_name          = 火花管家
 desc                  = 每天定时替你给指定好友发一条消息，维持抖音连续互动天数（火花）。支持扫码登录（含二次验证）、按昵称定位会话、发送后回读火花状态；每天一个时间点自动发一条，防重复记录、Bark / Webhook 通知与网页控制台。
 platform              = x86
@@ -16,4 +16,4 @@ ctl_stop              = true
 # 只走统一网关 Unix Socket，不监听任何 TCP 端口，端口检查无对象可查，关掉。
 checkport             = false
 disable_authorization_path = false
-changelog             = 新增反馈入口：页面右下角「反馈」按钮，可提交报错与建议到开发者服务器；SDK 本地打包，断网也能显示按钮，提交失败不影响主功能；提示请勿填写抖音账号密码验证码等敏感信息。
+changelog             = 开机自动停用修复：入口脚本 status 等待 docker 就绪（上限180秒），根治开机时应用中心抢跑 docker 未就绪导致的假停用
