@@ -16,4 +16,4 @@ ctl_stop              = true
 # 只走统一网关 Unix Socket，不监听任何 TCP 端口，端口检查无对象可查，关掉。
 checkport             = false
 disable_authorization_path = false
-changelog             = 首刷提示并入说明行同行，标题行回单行、标题与正文间距回归标准（测试包八）
+changelog             = 说明行与按钮行之间补间距，不再贴住（测试包九）
