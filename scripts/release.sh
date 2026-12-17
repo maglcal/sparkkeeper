@@ -116,6 +116,12 @@ m.write_text(re.sub(r"^version\s*=.*$", f"version               = {version}", s,
 # 打包标准：每包同步 manifest changelog 为本次更新的单条摘要（打包标准 2026-12-07）
 cl = os.environ.get("CHANGELOG_TEXT", "").strip()
 if cl:
+    # 护栏：CHANGELOG_TEXT 若以 / 开头（如 "/chat 直达页…"），Git Bash(MSYS) 会把
+    # 它当 POSIX 路径自动转成盘符路径写进 manifest（2026-12-17 包十事故）。
+    # 中招特征：出现盘符 + PortableGit。宁可 fail 也不带病出包。
+    if re.match(r"^[A-Za-z]:[/\\]", cl) or "PortableGit" in cl:
+        sys.exit(f"[ERROR] CHANGELOG_TEXT 疑似被 MSYS 路径转换污染：{cl[:80]!r}\n"
+                 f"        文案请勿以 / 开头（会被当路径转换），改写为中文开头再出包。")
     cl = " ".join(cl.split())  # manifest changelog 是单行，压掉换行
     s = m.read_text(encoding="utf-8")
     m.write_text(re.sub(r"^changelog\s*=.*$", f"changelog             = {cl}", s, count=1, flags=re.M), encoding="utf-8", newline="\n")
