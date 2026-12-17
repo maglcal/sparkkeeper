@@ -252,18 +252,19 @@ def test_send_sticker_failure_detail_carries_thumb_stats():
 
     assert not ok
     assert evidence == "none"
-    assert "16 秒内未见气泡回显" in detail
+    assert "30 秒内未见气泡回显" in detail
     assert "面板缩略图 0/24 已加载" in detail
 
 
 # ------------------------------- 聚焦 + 合成点击（2026-12-11 探针 v32 定案）
-def _run_send_sticker(events, *, click_exc=None, bubbles=None):
+def _run_send_sticker(events, *, click_exc=None, bubbles=None, top_new=False):
     """打桩跑 send_sticker 成功/点击失败路径，记录 focus/syn-click 事件顺序。
 
     events: 列表，按发生顺序追加 "focus" / "syn-click"。
     click_exc: 非 None 时合成点击（page.evaluate）抛该异常（测失败分支）。
     bubbles: _bubbles 按调用次序返回的序列；默认第 1 次空（基线）、
              之后返回稳定干净气泡（两次采样即判成功）。
+    top_new: _top_new_from_me_img 恒定返回值（顶部换新判据，默认关）。
     """
     clock = {"t": 1000.0}
 
@@ -316,6 +317,8 @@ def _run_send_sticker(events, *, click_exc=None, bubbles=None):
         stack.enter_context(patch.object(client, "_find_input", lambda page: _Box()))
         stack.enter_context(patch.object(client, "_bubbles", fake_bubbles))
         stack.enter_context(
+            patch.object(client, "_top_new_from_me_img", lambda page: top_new))
+        stack.enter_context(
             patch.object(client, "_open_sticker_panel", lambda page: True))
         stack.enter_context(
             patch.object(client, "_wait_sticker_thumbs", lambda page: (24, 24)))
@@ -353,3 +356,44 @@ def test_send_sticker_click_failure_returns_detail():
     assert "RuntimeError" in detail
     assert "聚焦" in detail
     assert "syn-click" in events  # 确实走到了点击这一步
+
+
+# ------------------- 顶部换新判据（2026-12-17 no-echo 三连诊）
+def test_send_sticker_top_change_detects_when_count_flat():
+    """计数漏判兜底：列表封顶时新贴纸挤进 0 号位、最旧同款挤出窗口，
+    含图气泡数原地踏步——顶部元素换新且是自己发的含图气泡必须判成功。
+
+    生产实锤（2026-12-17）：丶许诺/胡育东/刘垒三例 16 秒 no-echo，
+    截图里贴纸早已发出，计数式回读（len(hits) > before）始终不成立。
+    """
+    flame = {"fromMe": True, "imgs": 1, "pending": False, "failed": False,
+             "text": "", "src": ""}
+    events = []
+    ok, evidence, detail = _run_send_sticker(
+        events, bubbles=[[flame, flame]], top_new=True)
+    assert ok, detail
+    assert evidence == "page_echo"
+
+
+def test_send_sticker_top_change_requires_hits():
+    """顶部换新但读不到含图气泡时不能判成功——对方来消息把顶部换掉
+    就误报「已发送」比漏报更糟，宁可保守。"""
+    events = []
+    ok, evidence, detail = _run_send_sticker(
+        events, bubbles=[[]], top_new=True)
+    assert not ok
+    assert evidence == "none"
+    assert "30 秒内未见气泡回显" in detail
+
+
+def test_top_new_js_checks_identity_fromme_imgs():
+    """顶部换新判据 JS 合同：元素身份比对 + isFromMe + img 计数。
+
+    不能退化成文本比对——续火花好友顶部消息同款同文，文本比对恒相等；
+    也不能只看身份——对方来消息同样换顶部，必须 fromMe+含图双闸。
+    """
+    js = client._TOP_NEW_JS
+    assert "__spkBaseTop" in js
+    assert "isFromMe" in js
+    assert "querySelectorAll('img')" in js
+    assert "window.__spkBaseTop" in client._TOP_MARK_JS

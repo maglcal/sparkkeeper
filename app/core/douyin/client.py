@@ -906,7 +906,9 @@ def _bubbles(page, *, limit: int = 12) -> list[dict]:
         }""",
             limit,
         )
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        # 静默吞掉会让回读失败表现成「16 秒没气泡」，定性时查无对证
+        log.warning("_bubbles 读取失败：%s：%s", type(exc).__name__, exc)
         return []
 
 
@@ -919,6 +921,45 @@ def _count_sent(page, text: str) -> int:
         1 for it in _bubbles(page, limit=15)
         if it["fromMe"] and probe in _norm(it["text"])
     )
+
+
+# 顶部元素身份标记 / 判定（2026-12-17 no-echo 三连诊）：计数式回读
+# （前 N 条里 fromMe+含图的数量）在消息列表封顶时会漏判——新贴纸挤进
+# 0 号位、最旧那条（续火花好友往往也是火焰）同时挤出窗口，数量不增、
+# `len(hits) > before` 永远不成立，而截图里贴纸早已发出。元素引用存
+# window 跨 evaluate 有效：顶部换新、且新顶部是自己发的含图气泡才算回显。
+_TOP_MARK_JS = """() => {
+    const items = document.querySelectorAll('[data-e2e="msg-item-content"]');
+    window.__spkBaseTop = items[0] || null;
+}"""
+
+_TOP_NEW_JS = """() => {
+    const items = document.querySelectorAll('[data-e2e="msg-item-content"]');
+    const top = items[0] || null;
+    if (!top || top === window.__spkBaseTop) return {changed: false};
+    let a = top, fromMe = false;
+    for (let k = 0; k < 7 && a; k++) {
+        if (((a.className || '').toString()).includes('isFromMe')) fromMe = true;
+        a = a.parentElement;
+    }
+    return {changed: true, fromMe: fromMe,
+            imgs: top.querySelectorAll('img').length};
+}"""
+
+
+def _top_new_from_me_img(page) -> bool:
+    """列表顶部是否已换成「自己新发出的含图气泡」。
+
+    计数式回读的补充判据（背景见 _TOP_MARK_JS 注释）。基线在合成点击前
+    打标，之后才可能有新节点插入 0 号位：对方来消息不算（fromMe 拦掉），
+    节点原地重渲染不算（身份没变）。
+    """
+    try:
+        r = page.evaluate(_TOP_NEW_JS)
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(isinstance(r, dict) and r.get("changed")
+                and r.get("fromMe") and (r.get("imgs") or 0) > 0)
 
 
 # 输入框候选：主选择器失效时逐个尝试（抖音改版时 data-e2e 可能变）
@@ -1563,6 +1604,13 @@ def send_sticker(page, friend_name: str, sticker_name: str,
             except Exception as exc:  # noqa: BLE001
                 return False, "none", f"输入框聚焦失败（{type(exc).__name__}）"
 
+        # 顶部元素身份基线：紧跟合成点击前打标（面板已开、焦点已给，
+        # 此后才可能有新节点插入 0 号位）——计数式回读漏判时的补充判据
+        try:
+            page.evaluate(_TOP_MARK_JS)
+        except Exception:  # noqa: BLE001
+            pass
+
         # 合成派发到 imgBox（v32 定案）：发送处理器挂在子元素 imgBox 上，
         # 且不检查 isTrusted——合成 pointer/mouse 全序列即可触发发送
         # （v32d D1 实锤 POST message/send + 气泡）。不用 locator 可信
@@ -1586,15 +1634,21 @@ def send_sticker(page, friend_name: str, sticker_name: str,
         )
 
         start = time.time()
-        deadline = start + 16
+        # 16→30 秒（2026-12-17）：三例失败截图全在 16.4s 拍到已发出的
+        # 贴纸——发送落地比回读窗口慢半拍，多留一半余量
+        deadline = start + 30
         clean = 0
         saw_hit = False
         enter_done = False
+        next_log = 0.0
         while time.time() < deadline:
             page.wait_for_timeout(500)
             hits = [it for it in _bubbles(page, limit=20)
                     if it["fromMe"] and it["imgs"] > 0]
-            if len(hits) > before:
+            # 计数不增 ≠ 没发：列表封顶时新气泡挤进 0 号位、最旧的同款
+            # 挤出窗口，数量原地踏步——顶部换新判据兜住这种漏判
+            top_new = _top_new_from_me_img(page)
+            if len(hits) > before or (top_new and bool(hits)):
                 saw_hit = True
                 top = hits[0]  # 最新在前
                 if top["failed"]:
@@ -1617,12 +1671,22 @@ def send_sticker(page, friend_name: str, sticker_name: str,
                         box.evaluate(_DOM_ENTER_JS)
                 except Exception:  # noqa: BLE001
                     pass
+            now = time.time()
+            if now >= next_log:
+                # 采样日志：下次 no-echo 直接从日志分辨「计数没涨」还是
+                # 「压根没进 DOM」，不用再拉截图猜
+                log.info(
+                    "回读采样 %ds：含图气泡 %s（基线 %s），顶部换新=%s",
+                    int(now - start), len(hits), before, top_new)
+                next_log = now + 5
 
         _debug_shot(page, "sticker-no-echo")
         tl, tt = _sticker_thumbs(page)
         thumb_note = f"，面板缩略图 {tl}/{tt} 已加载" if tt else "，面板读不到缩略图"
         if saw_hit:
             return False, "none", f"表情气泡出现过但一直未确认稳定（{name}{thumb_note}）"
-        return False, "none", f"点表情后 16 秒内未见气泡回显（{name}{thumb_note}）"
+        return False, "none", (
+            f"点表情后 {int(deadline - start)} 秒内未见气泡回显"
+            f"（{name}{thumb_note}）")
     finally:
         _restore_composer(page)
