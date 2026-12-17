@@ -177,7 +177,7 @@ main{max-width:1040px;margin:0 auto;padding:30px 26px 80px;display:grid;gap:16px
 /* 页面内动作按钮（如火花状态的「刷新」）：靠右贴标题行，不占正文位置 */
 .card h2 .h2-action{margin-left:auto;flex:0 0 auto;padding:6px 12px;font-size:12.5px;border-radius:9px}
 /* 首刷提示从标题行竖排挪到说明行右端（2026-12-17 用户要求与「勾选好友…」同行）：标题行回到单行无空腔，说明行左指引右提示 */
-#streaksCard .note{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
+#streaksCard .note{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:12px}
 #streaksCard .note .note-hint{font-size:11.5px;line-height:1.5;text-align:right;margin-left:auto}
 .sub{color:var(--txt3);font-weight:400;font-size:12px;margin-left:7px}
 .row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
