@@ -16,4 +16,4 @@ ctl_stop              = true
 # 只走统一网关 Unix Socket，不监听任何 TCP 端口，端口检查无对象可查，关掉。
 checkport             = false
 disable_authorization_path = false
-changelog             = 静态 CSS/JS 补发 no-cache，根治升级后新旧样式混排错位（测试包七）
+changelog             = 首刷提示并入说明行同行，标题行回单行、标题与正文间距回归标准（测试包八）
