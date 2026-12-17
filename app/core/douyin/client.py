@@ -1343,14 +1343,25 @@ def _wait_sticker_thumbs(page, *, seconds: float = 8.0) -> tuple[int, int]:
 # 匹配顺序：desc/aria-label/title/alt 精确 → 包含 → 滚动面板重找 → fallback 序号。
 _LOCATE_STICKER_JS = r"""
 ([name, fallbackIndex]) => {
+  // /chat 整页 IM 没有 im-dialog（面板挂在 .semi-modal portal 下）：容器判定
+  // 放宽到「im-dialog 或 semi-modal 至少一个在」，查询根落到 document——每个
+  // 候选选择器都自带作用域前缀，不会误命中别处同名元素（与 Python 侧
+  // STICKER_PANELS 逐条对齐；2026-12-17 /chat 贴纸首跑实锤：thumbs 用
+  // .semi-modal 候选 24/24 命中，这里却因 im-dialog 早退报 sticker-not-found）。
   const dlg = document.querySelector('[data-e2e="im-dialog"]');
-  if (!dlg) return {clicked: false, reason: '私信浮层不在 DOM 里'};
-  const panelSels = ['[class*="emojiPanel"]', '[class*="EmojiPanel"]',
-                     '[class*="emoji"][class*="Panel"]',
-                     '[class*="stickerPanel"]', '[class*="StickerPanel"]'];
+  const semi = document.querySelector('.semi-modal');
+  if (!dlg && !semi) return {clicked: false, reason: '私信浮层不在 DOM 里'};
+  const panelSels = [
+    '[data-e2e="im-dialog"] [class*="emojiPanel"]',
+    '[data-e2e="im-dialog"] [class*="EmojiPanel"]',
+    '[data-e2e="im-dialog"] [class*="emoji"][class*="Panel"]',
+    '[data-e2e="im-dialog"] [class*="stickerPanel"]',
+    '[data-e2e="im-dialog"] [class*="StickerPanel"]',
+    '.semi-modal [class*="emojiPanel"]',
+  ];
   let panel = null;
   for (const s of panelSels) {
-    for (const p of dlg.querySelectorAll(s)) {
+    for (const p of document.querySelectorAll(s)) {
       const st = getComputedStyle(p);
       const r = p.getBoundingClientRect();
       if (st.display !== 'none' && st.visibility !== 'hidden' && r.height > 40) {

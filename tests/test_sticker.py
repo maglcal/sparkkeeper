@@ -101,6 +101,9 @@ def test_locate_sticker_js_is_nontrivial():
     assert "dispatchEvent" not in js   # 派发逻辑必须已移出定位 JS
     assert "fallbackIndex" in js       # 序号兜底
     assert "scrollTop" in js           # 虚拟渲染滚动重找
+    # /chat 整页 IM 的面板候选必须在 JS 里，与 Python 侧 STICKER_PANELS 对齐
+    # （2026-12-17 贴纸首跑实锤：只改了常量、漏了这个内联 JS → sticker-not-found）
+    assert '.semi-modal [class*="emojiPanel"]' in js
 
 
 # ------------------------------------------------- 图片放行（2026-12-11 事故）
