@@ -16,4 +16,4 @@ ctl_stop              = true
 # 只走统一网关 Unix Socket，不监听任何 TCP 端口，端口检查无对象可查，关掉。
 checkport             = false
 disable_authorization_path = false
-changelog             = 说明行与按钮行之间补间距，不再贴住（测试包九）
+changelog             = D:/Programs/WorkBuddy/versions/5.13.1/resources/vendor/PortableGit/chat 直达页贴纸定位适配修复，与面板查找逻辑对齐（测试包十）
