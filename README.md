@@ -24,7 +24,7 @@
 
 ## 能做什么
 
-- 按每日时间窗口轮询，在窗口内按配置分发任务（可配抖动、随机化、间隔）
+- 每天到点分发一轮（固定时间点或随机窗口内随机时刻，可配抖动、乱序、间隔）
 - 抖音通道：扫码登录（登录态持久化）、按昵称精确定位会话、发消息、**发完回读火花天数**判断当天是否真的续上
 - 每个「账号 → 目标」每天最多发一次；不确定结果落 `needs_verification`，当天不重发
 - 发送前只读巡查（worker 健康 + 配置完整性），异常事件通过 webhook 通知
@@ -232,10 +232,12 @@ docker compose run --rm task python main.py --patrol
 
 ## 配置要点
 
-- `dispatch.window`：`startHour`/`endHour` 支持跨零点（如 22→6）；`intervalMinutes` 是轮询频率。
+- `dispatch.dailyTime`：固定发送时间点（默认 09:00）。
+- `dispatch.windowStart` / `dispatch.windowEnd`：随机时间窗口（如 `09:00`–`11:00`）。配置后每天在窗口内给每个账号随机抽一个时刻发送，抽签当天只抽一次并落盘（容器重启不重抽）；两个字段必须成对且都是合法 `HH:MM` 才生效，支持跨零点（如 `22:00`–`06:00`），留空则退回 `dailyTime` 单点模式。
 - `dispatch.jitter`：账号启动延迟、目标间隔的随机区间，避免固定节奏。
 - `dispatch.maxAttemptsPerDay`：单个目标每天最大尝试次数。
 - `dispatch.retryGapMinutes`：失败后隔多久才允许再试（默认 20 分钟）。定时器一分钟一轮，设 0 会让重试挤在几分钟内烧完。
+- `workers.douyin.messages`：消息池，文字存字符串、原生表情存 `{"type":"sticker","name":"比心"}`；每个目标每天按天随机挑一条（同一天重试内容不变），目标级 `payload.text`/`payload.sticker` 优先于池子。
 - `patrol.offsetMinutesBeforeWindow`：预留字段，巡查目前每轮都跑。
 - `storage`：只写环境变量名，不写实际密钥。
 

@@ -170,16 +170,23 @@
         <div class="row">
           <label>每天 <input type="time" id="dailyTime" value="09:00" style="width:120px" /> 自动发送</label>
         </div>
-        <p class="note">续火花的规则是每天互发一条消息即可保留。到点后自动给每位选中的好友各发一条；当天已发过不会重复，明天同一时间再来。首次启动会立即补发今天的一条。</p>
+        <div class="row" style="margin-top:6px">
+          <label>或在 <input type="time" id="windowStart" style="width:110px" /> – <input type="time" id="windowEnd" style="width:110px" /> 内随机选时刻</label>
+        </div>
+        <p class="note">续火花的规则是每天互发一条消息即可保留。到点后自动给每位选中的好友各发一条；当天已发过不会重复，明天同一时间再来。首次启动会立即补发今天的一条。填了时间段就改成：每天在窗口内随机挑一个时刻发送（同一账号当天只抽一次，重启不重抽），降低发送时间的规律性；两个框都留空则按上面的固定时间。支持跨零点（如 22:00–06:00）。</p>
       </div>
 
       <div class="setting-block">
-        <div class="block-title"><svg class="bicon"><use href="#i-bolt"/></svg>发送内容 <span class="sub">未单独设置的好友使用默认内容</span></div>
-        <div class="row">
-          <label>默认内容 <input type="text" id="defaultText" maxlength="60" style="width:220px" placeholder="在" /></label>
-          <button id="saveContent" class="ghost" style="padding:6px 12px">保存默认内容</button>
+        <div class="block-title"><svg class="bicon"><use href="#i-bolt"/></svg>发送内容 <span class="sub">多条内容每天随机发一条，降低发送规律性</span></div>
+        <div id="poolEditor">
+          <div class="empty">加载中…</div>
         </div>
-        <p class="note">续火花只需发一条消息即可点亮，默认「在」。可在下方好友列表里给某个人单独设置内容；也可以填抖音原生表情名（如「比心」），填了就发原生表情、优先于文字。</p>
+        <div class="row" style="margin-top:10px">
+          <button id="addPoolText" class="ghost" style="padding:6px 12px">+ 加文字</button>
+          <button id="addPoolSticker" class="ghost" style="padding:6px 12px">+ 加表情</button>
+          <button id="saveContent" class="ghost" style="padding:6px 12px">保存发送内容</button>
+        </div>
+        <p class="note">池子里的文字/表情每天随机挑一条发，同一目标当天重试内容不变。单个好友在下方列表里单独设置内容时固定发那一条、不参与随机；表情填抖音原生表情名（如「比心」）。池子删空时发「在」。</p>
       </div>
 
       <div class="setting-block">

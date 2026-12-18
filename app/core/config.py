@@ -59,6 +59,19 @@ def _migrate(data: dict[str, Any]) -> None:
         gap = 0
     if gap <= 0:
         dispatch["retryGapMinutes"] = 20
+
+    # 随机时间窗口：windowStart/windowEnd 必须成对且都是合法 "HH:MM"，
+    # 否则成对删除退回 dailyTime 单点模式——半截窗口比没有窗口更难排查。
+    from utils.timeutil import valid_daily_time
+
+    ws = str(dispatch.get("windowStart") or "").strip()
+    we = str(dispatch.get("windowEnd") or "").strip()
+    if valid_daily_time(ws) and valid_daily_time(we):
+        dispatch["windowStart"] = ws
+        dispatch["windowEnd"] = we
+    else:
+        dispatch.pop("windowStart", None)
+        dispatch.pop("windowEnd", None)
     patrol = data.get("patrol")
     if isinstance(patrol, dict):
         patrol.pop("offsetMinutesBeforeWindow", None)

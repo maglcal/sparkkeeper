@@ -9,6 +9,7 @@ import time
 
 from core import evidence as ev
 from core.config import accounts, targets
+from core.daily_draw import account_moment
 from core.locks import AccountLocks
 from core.models import DispatchOutcome, PatrolReport
 from core.notifications import notify
@@ -16,7 +17,15 @@ from core.patrol import run_patrol
 from core.state import StateStore
 from core.workers.registry import WorkerRegistry, UnknownWorker
 from utils.logging import get_logger
-from utils.timeutil import daily_time_reached, day_key, get_tz, now_in
+from utils.timeutil import (
+    daily_time_reached,
+    day_key,
+    get_tz,
+    now_in,
+    window_config,
+    window_duration_minutes,
+    window_instance_start,
+)
 
 log = get_logger("scheduler")
 
@@ -35,9 +44,16 @@ class Scheduler:
         self.locks = locks or AccountLocks()
 
     def daily_time_reached(self) -> bool:
-        """是否已到当天设定的发送时间点（每天只发一轮，到点后当天一直算到点）。"""
-        daily = self.config["dispatch"].get("dailyTime", "09:00")
+        """是否已到当天设定的发送时间点（每天只发一轮，到点后当天一直算到点）。
+
+        随机窗口模式（dispatch.windowStart/windowEnd）：到点 = 当前所处窗口已开启；
+        窗口内每个账号再各等自己的随机时刻（见 run()）。
+        """
         now = now_in(get_tz(self.config.get("timezone")))
+        win = window_config(self.config["dispatch"])
+        if win:
+            return now >= window_instance_start(now, *win)
+        daily = self.config["dispatch"].get("dailyTime", "09:00")
         return daily_time_reached(now, daily)
 
     # 兼容旧调用名：语义从"时间窗口"改为"当天是否已到点"
@@ -69,17 +85,34 @@ class Scheduler:
                 log.warning("巡查发现问题 %d 项，相关账号仍会由后续 claim 逻辑跳过", len(report.issues))
                 notify(self.config, "patrol.failed", f"巡查发现 {len(report.issues)} 项问题")
 
-        day = day_key(now_in(get_tz(self.config.get("timezone"))))
+        now = now_in(get_tz(self.config.get("timezone")))
+        day = day_key(now)
         # 手动强制执行时连关闭的账号也发；定时调度只发开启的账号。
         accs = [a for a in accounts(self.config) if (a.enabled or force)]
         tgts = targets(self.config)
         jitter = self.config["dispatch"].get("jitter", {})
+        # 随机窗口：窗口开启只是总闸，每个账号还要等自己抽到的时刻
+        win = window_config(self.config["dispatch"])
+        win_inst = window_instance_start(now, *win) if win else None
+        win_dur = window_duration_minutes(*win) if win else None
         outcomes: list[DispatchOutcome] = []
 
         for acc in accs:
             if cancelled():
                 log.warning("本轮收到取消信号，停止后续账号（已完成的目标不回滚）")
                 break
+            if not force and win_inst is not None:
+                # 当天首次走到这里才抽签并落盘；窗口没开不会进到这（上面已拦）
+                moment = account_moment(acc.id, win_inst, win_dur, now)
+                if now < moment:
+                    # 每分钟一轮，等窗口内随机时刻的账号会反复走到这：
+                    # debug 级别，抽签本身已 info 报过一次
+                    log.debug(
+                        "账号 %s 随机时刻 %s 未到，本轮跳过",
+                        acc.id,
+                        moment.strftime("%H:%M"),
+                    )
+                    continue
             with self.locks.acquire(acc.id, timeout=30) as got:
                 if not got:
                     log.warning("账号 %s 正被其他任务占用，跳过", acc.id)

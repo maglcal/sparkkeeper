@@ -5,6 +5,8 @@
   "dispatch": {
     "enabled": true,
     "dailyTime": "09:00",
+    "windowStart": "",
+    "windowEnd": "",
     "jitter": {
       "accountStartMinSeconds": 5,
       "accountStartMaxSeconds": 30,

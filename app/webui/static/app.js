@@ -70,7 +70,9 @@ function updateOverviewAccounts(s) {
 function updateOverviewTimer(s) {
   const t = $('#ovTimerT'), sub = $('#ovTimerSub');
   if (!t) return;
-  t.textContent = (s.dailyTime || '—');
+  t.textContent = (s.windowStart && s.windowEnd)
+    ? `${s.windowStart}–${s.windowEnd}`
+    : (s.dailyTime || '—');
   sub.innerHTML = s.alive
     ? '<span class="pill on">运行中</span>'
     : '<span class="pill off">未运行</span>';
@@ -131,7 +133,10 @@ async function loadSchedulerStatus() {
     $('#schedulerStatus').innerHTML =
       `<b>定时器：${s.alive ? '运行中' : '未运行或心跳过期'}</b>` +
       ` · 服务器时间 ${escapeHtml(s.serverNow)}（${escapeHtml(s.timezone)}）` +
-      ` · 每天 ${escapeHtml(s.dailyTime)} · 总闸${s.dispatchEnabled ? '开启' : '关闭'}` +
+      ` · ${(s.windowStart && s.windowEnd)
+        ? `每天 ${escapeHtml(s.windowStart)}–${escapeHtml(s.windowEnd)} 随机时刻`
+        : `每天 ${escapeHtml(s.dailyTime)}`}` +
+      ` · 总闸${s.dispatchEnabled ? '开启' : '关闭'}` +
       ` · 最近心跳 ${escapeHtml(age)} · 最近执行 ${escapeHtml(lastRun)}` +
       (hb.lastError ? `<div class="warnings">⚠ ${escapeHtml(hb.lastError)}</div>` : '');
     updateOverviewTimer(s);
@@ -418,13 +423,74 @@ function renderSettings(s) {
   $('#autoEnabled').checked = !!a.enabled;
   const sch = s.schedule || {};
   $('#dailyTime').value = sch.dailyTime || '09:00';
-  $('#defaultText').value = s.defaultText || '';
+  $('#windowStart').value = sch.windowStart || '';
+  $('#windowEnd').value = sch.windowEnd || '';
   $('#saveNote').textContent = '';
+
+  // 消息池：后端 pool 缺失（旧接口）时按 defaultText 造一条文字兜底
+  state.pool = (Array.isArray(s.pool) && s.pool.length
+    ? s.pool
+    : [{ type: 'text', text: s.defaultText || '在' }])
+    .map((m) => ({
+      type: m.type === 'sticker' ? 'sticker' : 'text',
+      value: m.type === 'sticker' ? (m.name || '') : (m.text || ''),
+    }))
+    .filter((m) => m.value);
+  renderPoolEditor();
 
   state.targetRows = (s.targets || []).map((t) => ({
     friend: t.friend, text: t.text || '', sticker: t.sticker || '',
   }));
   renderTargetEditor();
+}
+
+function renderPoolEditor() {
+  const box = $('#poolEditor');
+  if (!state.pool.length) {
+    box.innerHTML = '<div class="empty">池子是空的——点下方按钮添加；空池会发「在」</div>';
+    return;
+  }
+  box.innerHTML = state.pool.map((m, i) => `
+    <div class="target-row" data-pi="${i}">
+      <span class="friend">${m.type === 'sticker' ? '表情' : '文字'}</span>
+      <input type="text" value="${escapeHtml(m.value)}" maxlength="${m.type === 'sticker' ? 30 : 60}"
+             placeholder="${m.type === 'sticker' ? '表情名（如 比心）' : '消息内容'}" data-pool="${i}" />
+      <button class="remove" data-premove="${i}">移除</button>
+    </div>`).join('');
+  box.querySelectorAll('[data-pool]').forEach((el) => {
+    el.addEventListener('input', (e) => {
+      state.pool[Number(e.target.dataset.pool)].value = e.target.value;
+    });
+  });
+  box.querySelectorAll('[data-premove]').forEach((el) => {
+    el.addEventListener('click', (e) => {
+      state.pool.splice(Number(e.currentTarget.dataset.premove), 1);
+      renderPoolEditor();
+    });
+  });
+}
+
+function collectSettingsPayload() {
+  return {
+    enabled: $('#autoEnabled').checked,
+    dailyTime: $('#dailyTime').value || '09:00',
+    windowStart: $('#windowStart').value || '',
+    windowEnd: $('#windowEnd').value || '',
+    // defaultText 仍随包带给旧逻辑兜底；新逻辑以 messages 池为准
+    defaultText: (state.pool.find((m) => m.type === 'text') || {}).value || '',
+    messages: state.pool
+      .map((m) => (m.type === 'sticker'
+        ? { type: 'sticker', name: (m.value || '').trim() }
+        : (m.value || '').trim()))
+      .filter((m) => (typeof m === 'string' ? m : m.name)),
+    targets: state.targetRows
+      .map((t) => ({
+        friend: t.friend.trim(),
+        text: (t.text || '').trim(),
+        sticker: (t.sticker || '').trim(),
+      }))
+      .filter((t) => t.friend),
+  };
 }
 
 function renderTargetEditor() {
@@ -456,21 +522,6 @@ function renderTargetEditor() {
       renderTargetEditor();
     });
   });
-}
-
-function collectSettingsPayload() {
-  return {
-    enabled: $('#autoEnabled').checked,
-    dailyTime: $('#dailyTime').value || '09:00',
-    defaultText: $('#defaultText').value,
-    targets: state.targetRows
-      .map((t) => ({
-        friend: t.friend.trim(),
-        text: (t.text || '').trim(),
-        sticker: (t.sticker || '').trim(),
-      }))
-      .filter((t) => t.friend),
-  };
 }
 
 async function saveAllSettings(btnSel = '#saveSettings', noteSel = '#saveNote') {
@@ -516,8 +567,22 @@ $('#addTarget').addEventListener('click', () => {
 });
 
 $('#saveContent').addEventListener('click', async () => {
-  // 默认内容也随整体设置一起保存，避免只存一半
+  // 消息池也随整体设置一起保存，避免只存一半
   await saveAllSettings();
+});
+
+$('#addPoolText').addEventListener('click', () => {
+  state.pool = state.pool || [];
+  state.pool.push({ type: 'text', value: '' });
+  renderPoolEditor();
+  $('#saveNote').textContent = '已加一条文字，记得点「保存发送内容」或「保存全部设置」';
+});
+
+$('#addPoolSticker').addEventListener('click', () => {
+  state.pool = state.pool || [];
+  state.pool.push({ type: 'sticker', value: '' });
+  renderPoolEditor();
+  $('#saveNote').textContent = '已加一条表情，记得点「保存发送内容」或「保存全部设置」';
 });
 
 // ------------------------------------------------------------------ 通知设置

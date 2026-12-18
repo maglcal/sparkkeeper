@@ -47,6 +47,8 @@ def main() -> int:
                     "now": now.isoformat(timespec="seconds"),
                     "timezone": config.get("timezone", "Asia/Shanghai"),
                     "dailyTime": config.get("dispatch", {}).get("dailyTime", "09:00"),
+                "windowStart": config.get("dispatch", {}).get("windowStart", ""),
+                "windowEnd": config.get("dispatch", {}).get("windowEnd", ""),
                     "dispatchEnabled": bool(config.get("dispatch", {}).get("enabled", True)),
                     "reached": reached,
                     "running": running,

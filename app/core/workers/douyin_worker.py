@@ -1,7 +1,7 @@
 """抖音续火花 worker：网页版私信通道。
 
 每个 target 对应一个好友：payload.friend 是好友昵称（必须完全一致），
-payload.text 可选，不给就用 options.messages 里按 target 固定挑一条。
+payload.text 可选，不给就用 options.messages 池按天随机挑一条。
 
 消息有两种类型（2026-12-07 起支持原生表情）：
   文字   {"type": "text", "text": "..."}（或直接给字符串）
@@ -14,11 +14,14 @@ target 级 payload.sticker 优先于 payload.text；池子里 dict 条目按 typ
 """
 from __future__ import annotations
 
+import random
+
 from core.douyin import client
 from core.douyin.session import open_browser, profile_ready
 from core.models import Account, SendResult, Target
 from core.workers.base import Worker
 from utils.logging import get_logger
+from utils.timeutil import day_key, get_tz, now_in
 
 log = get_logger("worker.douyin")
 
@@ -44,8 +47,27 @@ def _as_message(item) -> dict:
 class DouyinWorker(Worker):
     name = "douyin"
 
+    def _today(self) -> str:
+        """当天日期（按配置时区），与调度层 claim 的 day 同源。
+
+        读配置只为拿 timezone；配置不可读时退回容器 TZ/北京时间，
+        最坏情况只影响跨日边界那一刻选到哪条内容，不影响发送幂等。
+        """
+        try:
+            from core.config import load_config
+
+            tz = get_tz(load_config().get("timezone"))
+        except Exception:  # noqa: BLE001
+            tz = get_tz()
+        return day_key(now_in(tz))
+
     def _pick_message(self, target: Target) -> dict:
-        """决定这个 target 发什么。优先级：payload.sticker > payload.text > 消息池。"""
+        """决定这个 target 发什么。优先级：payload.sticker > payload.text > 消息池。
+
+        池子多条时按天随机：种子 = target.id + 当天日期——同一目标同一天
+        重发内容一致（回读比对、失败重试不换内容），跨天才换一条。比旧版
+        按 hash(target.id) 永久固定同一条更难被识别为机器发送（2026-12-18）。
+        """
         payload = target.payload or {}
         sticker = str(payload.get("sticker") or "").strip()
         if sticker:
@@ -56,8 +78,10 @@ class DouyinWorker(Worker):
         pool = self.options.get("messages") or DEFAULT_MESSAGES
         if not isinstance(pool, list) or not pool:
             pool = list(DEFAULT_MESSAGES)
-        # 固定目标取同一条：同一天重发内容一致，页面回显才好比对
-        return _as_message(pool[hash(target.id) % len(pool)])
+        if len(pool) == 1:
+            return _as_message(pool[0])
+        seed = f"{target.id}:{self._today()}"
+        return _as_message(random.Random(seed).choice(pool))
 
     def health_check(self) -> tuple[bool, str]:
         try:

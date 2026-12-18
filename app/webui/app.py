@@ -501,6 +501,9 @@ def scheduler_status(request: Request):
     config = load_config()
     hb = read_heartbeat()
     now = now_in(get_tz(config.get("timezone")))
+    from utils.timeutil import window_config
+
+    win = window_config(config["dispatch"])
     age = None
     alive = False
     if hb:
@@ -514,6 +517,8 @@ def scheduler_status(request: Request):
         "timezone": config.get("timezone", "Asia/Shanghai"),
         "dispatchEnabled": bool(config["dispatch"].get("enabled", True)),
         "dailyTime": config["dispatch"].get("dailyTime", "09:00"),
+        "windowStart": win[0] if win else "",
+        "windowEnd": win[1] if win else "",
         "alive": alive,
         "heartbeatAgeSeconds": round(age, 1) if age is not None else None,
         "heartbeat": hb,
@@ -672,6 +677,24 @@ def _targets_of(config: dict, account_id: str) -> list[dict]:
     return out
 
 
+def _pool_entry(m) -> dict | None:
+    """把消息池条目归一成 {"type":"text","text":...} / {"type":"sticker","name":...}。
+
+    池子里混着字符串（文字）与 dict（原生表情）；空条目返回 None 由调用方过滤。
+    """
+    if isinstance(m, str):
+        t = m.strip()
+        return {"type": "text", "text": t} if t else None
+    if isinstance(m, dict):
+        name = str(m.get("name") or "").strip()
+        text = str(m.get("text") or "").strip()
+        if str(m.get("type") or "").strip().lower() == "sticker" or (name and not text):
+            return {"type": "sticker", "name": name} if name else None
+        if text:
+            return {"type": "text", "text": text}
+    return None
+
+
 @app.get("/api/settings/{account_id}")
 def get_settings(request: Request, account_id: str):
     """读取账号的完整自动续火花设置；缺配置时给出明确提示。"""
@@ -704,8 +727,9 @@ def get_settings(request: Request, account_id: str):
     if not default_text.strip():
         warnings.append("发送内容为空，将以默认值「在」发送")
 
-    from utils.timeutil import parse_daily_time
+    from utils.timeutil import parse_daily_time, window_config
     dh, dm = parse_daily_time(config["dispatch"].get("dailyTime"))
+    win = window_config(config["dispatch"])
 
     return {
         "account": {
@@ -717,8 +741,11 @@ def get_settings(request: Request, account_id: str):
         "dispatchEnabled": bool(config["dispatch"].get("enabled", True)),
         "schedule": {
             "dailyTime": f"{dh:02d}:{dm:02d}",
+            "windowStart": win[0] if win else "",
+            "windowEnd": win[1] if win else "",
         },
         "defaultText": default_text,
+        "pool": [e for e in (_pool_entry(m) for m in (msgs or [])) if e],
         "targets": targets,
         "warnings": warnings,
     }
@@ -786,8 +813,8 @@ async def save_settings(request: Request, account_id: str):
     # 总闸常开，由账号级开关控制；避免关一个账号把全局调度也停了
     config["dispatch"]["enabled"] = True
 
-    # 每天一个发送时间点；续火花一天一条，不需时间窗口/间隔
-    from utils.timeutil import parse_daily_time
+    # 每天一个发送时间点；随机窗口 windowStart/windowEnd 成对且合法才生效
+    from utils.timeutil import parse_daily_time, valid_daily_time
     dh, dm = parse_daily_time(body.get("dailyTime"))
     daily_time = f"{dh:02d}:{dm:02d}"
     config["dispatch"]["dailyTime"] = daily_time
@@ -795,26 +822,62 @@ async def save_settings(request: Request, account_id: str):
     # 统一保底为 3（sent/needs_verification 仍按天去重），设置页写 1 会让
     # 配置文件与运行时语义打架（2026-12-04 现场排查）。
     config["dispatch"].pop("window", None)  # 清掉旧版窗口字段
+    ws = str(body.get("windowStart") or "").strip()
+    we = str(body.get("windowEnd") or "").strip()
+    if valid_daily_time(ws) and valid_daily_time(we):
+        config["dispatch"]["windowStart"] = ws
+        config["dispatch"]["windowEnd"] = we
+    else:
+        config["dispatch"].pop("windowStart", None)
+        config["dispatch"].pop("windowEnd", None)
 
     default_text = str(body.get("defaultText") or "").strip()[:200] or "在"
     dw = config.setdefault("workers", {}).setdefault("douyin", {})
-    # 默认文字放池首；手工往配置里加的字典条目（原生表情等）保留，别被界面保存冲掉
-    old_pool = dw.get("messages")
-    preserved = [m for m in (old_pool if isinstance(old_pool, list) else [])
-                 if isinstance(m, dict)]
-    dw["messages"] = [default_text] + preserved
+    raw_pool = body.get("messages")
+    if isinstance(raw_pool, list):
+        # 设置页消息池编辑器整份提交：文字存字符串、表情存 dict（沿用旧格式）。
+        # 池子被删空 → 回退默认文字，不留空池（空池运行时会发不出内容）。
+        pool: list = []
+        for item in raw_pool[:20]:
+            e = _pool_entry(item)
+            if not e:
+                continue
+            if e["type"] == "sticker":
+                pool.append({"type": "sticker", "name": e["name"][:60]})
+            elif e["text"][:200]:
+                pool.append(e["text"][:200])
+        dw["messages"] = pool or [default_text]
+    else:
+        # 旧客户端（不带 messages 字段）：默认文字放池首；手工往配置里加的
+        # 字典条目（原生表情等）保留，别被界面保存冲掉
+        old_pool = dw.get("messages")
+        preserved = [m for m in (old_pool if isinstance(old_pool, list) else [])
+                     if isinstance(m, dict)]
+        dw["messages"] = [default_text] + preserved
 
     save_config(config)
-    log.info("设置已保存 account=%s enabled=%s 目标=%d 每天发送时间=%s",
-             account_id, acc["enabled"], len(new_ids), daily_time)
+    # 回显以实际落盘为准：坏窗口已被 pop，别把原始入参当生效值返回
+    from utils.timeutil import window_config
+
+    saved_win = window_config(config["dispatch"])
+    win_note = (
+        f"每天 {saved_win[0]}–{saved_win[1]} 内随机选一个时刻" if saved_win
+        else f"每天 {daily_time}"
+    )
+    log.info("设置已保存 account=%s enabled=%s 目标=%d 发送时间=%s",
+             account_id, acc["enabled"], len(new_ids), win_note)
     return {
         "ok": True,
         "accountId": account_id,
         "enabled": acc["enabled"],
         "targetCount": len(new_ids),
-        "schedule": {"dailyTime": daily_time},
+        "schedule": {
+            "dailyTime": daily_time,
+            "windowStart": saved_win[0] if saved_win else "",
+            "windowEnd": saved_win[1] if saved_win else "",
+        },
         "defaultText": default_text,
-        "note": f"设置已保存，每天 {daily_time} 自动给每位好友发一条；当天已发过不会重复",
+        "note": f"设置已保存，{win_note} 自动给每位好友发一条；当天已发过不会重复",
     }
 
 
