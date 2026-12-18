@@ -16,4 +16,4 @@ ctl_stop              = true
 # 只走统一网关 Unix Socket，不监听任何 TCP 端口，端口检查无对象可查，关掉。
 checkport             = false
 disable_authorization_path = false
-changelog             = 发送时间随机窗口、内容每天随机一条、群聊目标保活跃（0.1.5 测试包）
+changelog             = 执行时间固定/随机单选二选一、内容每天随机一条、群聊目标保活跃（0.1.5 测试包）
