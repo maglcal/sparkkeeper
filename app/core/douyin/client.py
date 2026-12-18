@@ -1163,7 +1163,24 @@ def _open_chat(page, row, name: str) -> bool:
     return False
 
 
-def send_message(page, friend_name: str, text: str) -> tuple[bool, str, str]:
+def _title_matches(title: str, name: str, *, loose: bool = False) -> bool:
+    """聊天窗标题与目标名是否一致。title 为空 = 取不到昵称，不拦（见 _chat_title）。
+
+    loose（群聊目标）：群窗标题可能带成员数等后缀（如「技术来了三群 (42)」），
+    严格相等会把发送拦死；放宽为双向包含——仍能挡住开错会话，只是容忍装饰差异。
+    """
+    if not title:
+        return True
+    t, n = _norm(title), _norm(name)
+    if t == n:
+        return True
+    if loose and t and n:
+        return n in t or t in n
+    return False
+
+
+def send_message(page, friend_name: str, text: str, *,
+                 loose_title: bool = False) -> tuple[bool, str, str]:
     """给指定好友发一条消息。
 
     返回 (ok, evidence, detail)：
@@ -1183,7 +1200,7 @@ def send_message(page, friend_name: str, text: str) -> tuple[bool, str, str]:
     page.wait_for_timeout(1500)
 
     title = _chat_title(page)
-    if title and _norm(title) != _norm(name):
+    if not _title_matches(title, name, loose=loose_title):
         return False, "none", f"聊天窗口对象不符：想要 {name}，实际 {title}"
 
     box = _find_input(page)
@@ -1529,7 +1546,8 @@ def _restore_composer(page) -> None:
 
 
 def send_sticker(page, friend_name: str, sticker_name: str,
-                 *, fallback_index: int | None = None) -> tuple[bool, str, str]:
+                 *, fallback_index: int | None = None,
+                 loose_title: bool = False) -> tuple[bool, str, str]:
     """给指定好友发一个抖音原生表情（比心、续火花贴纸等）。
 
     与 send_message 共用会话打开和标题校验；发送靠点表情面板里的项，
@@ -1553,7 +1571,7 @@ def send_sticker(page, friend_name: str, sticker_name: str,
         return False, "none", "点击会话后聊天窗没有打开"
     page.wait_for_timeout(1500)
     title = _chat_title(page)
-    if title and _norm(title) != _norm(name):
+    if not _title_matches(title, name, loose=loose_title):
         return False, "none", f"聊天窗口对象不符：想要 {name}，实际 {title}"
     if _find_input(page) is None:
         return False, "none", "聊天窗已打开但找不到输入框"

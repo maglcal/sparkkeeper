@@ -440,6 +440,7 @@ function renderSettings(s) {
 
   state.targetRows = (s.targets || []).map((t) => ({
     friend: t.friend, text: t.text || '', sticker: t.sticker || '',
+    group: !!t.group,
   }));
   renderTargetEditor();
 }
@@ -488,6 +489,7 @@ function collectSettingsPayload() {
         friend: t.friend.trim(),
         text: (t.text || '').trim(),
         sticker: (t.sticker || '').trim(),
+        group: !!t.group,
       }))
       .filter((t) => t.friend),
   };
@@ -504,6 +506,9 @@ function renderTargetEditor() {
       <span class="friend">${escapeHtml(t.friend)}</span>
       <input type="text" value="${escapeHtml(t.text)}" maxlength="60" placeholder="内容（留空用默认）" data-text="${i}" />
       <input type="text" value="${escapeHtml(t.sticker || '')}" maxlength="30" placeholder="表情名（可选，如 比心）" data-sticker="${i}" />
+      <label class="group-tag" title="群聊目标：每天发一条保活跃，不回读火花（群不计火花）">
+        <input type="checkbox" data-group="${i}"${t.group ? ' checked' : ''} /> 群
+      </label>
       <button class="remove" data-remove="${i}">移除</button>
     </div>`).join('');
   box.querySelectorAll('[data-text]').forEach((el) => {
@@ -514,6 +519,11 @@ function renderTargetEditor() {
   box.querySelectorAll('[data-sticker]').forEach((el) => {
     el.addEventListener('input', (e) => {
       state.targetRows[Number(e.target.dataset.sticker)].sticker = e.target.value;
+    });
+  });
+  box.querySelectorAll('[data-group]').forEach((el) => {
+    el.addEventListener('change', (e) => {
+      state.targetRows[Number(e.target.dataset.group)].group = e.target.checked;
     });
   });
   box.querySelectorAll('[data-remove]').forEach((el) => {
@@ -561,7 +571,7 @@ $('#addTarget').addEventListener('click', () => {
     $('#saveNote').textContent = `「${friend}」已在列表中`;
     return;
   }
-  state.targetRows.push({ friend, text: '', sticker: '' });
+  state.targetRows.push({ friend, text: '', sticker: '', group: false });
   renderTargetEditor();
   $('#saveNote').textContent = '已添加，记得点「保存全部设置」';
 });
@@ -823,10 +833,13 @@ function renderStreaks(rows) {
   // 有火花的排前面，其次按天数降序
   state.streakRows.sort((a, b) => (b.days - a.days) || a.name.localeCompare(b.name));
   const selected = new Set(state.targetRows.map((t) => t.friend));
+  // 已标「群」的目标不计火花：显示「群聊」而不是误导性的「无火花」
+  const groupSet = new Set(state.targetRows.filter((t) => t.group).map((t) => t.friend));
   tbody.innerHTML = state.streakRows
     .map((r, i) => {
-      const cls = r.days > 0 ? (r.lit ? 'pill on' : 'pill off') : 'pill none';
-      const txt = r.days > 0 ? (r.lit ? '点亮' : '已熄灭') : '无火花';
+      const isGroup = groupSet.has(r.name);
+      const cls = isGroup ? 'pill off' : (r.days > 0 ? (r.lit ? 'pill on' : 'pill off') : 'pill none');
+      const txt = isGroup ? '群聊' : (r.days > 0 ? (r.lit ? '点亮' : '已熄灭') : '无火花');
       const days = r.days > 0 ? `${r.days} 天` : '—';
       const checked = selected.has(r.name) ? ' checked' : '';
       return `<tr>
@@ -860,7 +873,7 @@ $('#addChecked').addEventListener('click', () => {
     const r = state.streakRows[Number(box.dataset.i)];
     if (!r) return;
     if (!state.targetRows.some((t) => t.friend === r.name)) {
-      state.targetRows.push({ friend: r.name, text: '', sticker: '' });
+      state.targetRows.push({ friend: r.name, text: '', sticker: '', group: false });
       added++;
     }
   });

@@ -302,13 +302,17 @@ td.empty,.empty{color:var(--txt3)}
 .switch-row{cursor:pointer;font-weight:600}
 .switch-row input[type="checkbox"]{width:16px;height:16px;accent-color:var(--ice);cursor:pointer}
 .switch-row .sub{font-weight:400}
-/* JS 依赖：.target-row / .friend / .remove */
+/* JS 依赖：.target-row / .friend / .remove / .group-tag */
 .target-row{display:flex;align-items:center;gap:8px;padding:7px 0;border-bottom:1px solid var(--stroke-2)}
 .target-row:last-child{border-bottom:0}
 /* 昵称过长时截断：它是标识不是正文，撑开会把右侧输入框挤成一条缝 */
 .target-row .friend{flex:0 1 auto;max-width:38%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .target-row input[type="text"]{flex:1;min-width:100px}
 .target-row input[data-sticker]{flex:0.6;min-width:90px}
+.target-row .group-tag{flex:0 0 auto;display:flex;align-items:center;gap:3px;
+  font-size:12px;color:var(--txt3);cursor:pointer;white-space:nowrap;
+  user-select:none}
+.target-row .group-tag input{accent-color:var(--ice);cursor:pointer}
 .target-row .remove{background:transparent;color:var(--txt3);border:1px solid var(--stroke);
   box-shadow:none;padding:4px 9px;font-size:12px;border-radius:7px}
 .target-row .remove:hover{color:var(--danger);border-color:var(--danger)}

@@ -98,6 +98,9 @@ class DouyinWorker(Worker):
         if not profile_ready(account.id):
             return SendResult(False, "none", "该账号还没有登录，请先在控制台扫码登录")
 
+        # 群聊目标（payload.group）：只求每天发一条保活跃，群不计火花——
+        # 跳过 before/after 两次火花扫描（省两轮会话列表滚动），文案也不提火花
+        is_group = bool((target.payload or {}).get("group"))
         msg = self._pick_message(target)
         before = None
         after = None
@@ -114,14 +117,22 @@ class DouyinWorker(Worker):
                 if state.state != "logged_in":
                     return SendResult(False, "none", f"登录态不可用：{state.detail}")
 
-                before = client.read_streak(page, friend)
+                if not is_group:
+                    before = client.read_streak(page, friend)
                 if msg["type"] == "sticker":
                     log.info("目标 %s 发送原生表情「%s」", friend, msg["name"])
-                    ok, evidence, detail = client.send_sticker(page, friend, msg["name"])
+                    ok, evidence, detail = client.send_sticker(
+                        page, friend, msg["name"], loose_title=is_group)
                 else:
-                    ok, evidence, detail = client.send_message(page, friend, msg["text"])
+                    ok, evidence, detail = client.send_message(
+                        page, friend, msg["text"], loose_title=is_group)
                 if not ok:
                     return SendResult(False, evidence, detail)
+
+                if is_group:
+                    return SendResult(
+                        True, evidence,
+                        f"{detail}；群聊目标每天发一条保活跃（群不计火花）")
 
                 # 回读火花：单方发送不会让天数+1，天数变化才说明当天双向已完成
                 after = client.read_streak(page, friend)

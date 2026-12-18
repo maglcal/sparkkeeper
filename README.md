@@ -27,6 +27,7 @@
 - 每天到点分发一轮（固定时间点或随机窗口内随机时刻，可配抖动、乱序、间隔）
 - 抖音通道：扫码登录（登录态持久化）、按昵称精确定位会话、发消息、**发完回读火花天数**判断当天是否真的续上
 - 每个「账号 → 目标」每天最多发一次；不确定结果落 `needs_verification`，当天不重发
+- **群聊目标**（目标行勾「群」）：给群每天发一条保活跃；群不计火花，跳过火花回读、标题校验放宽到双向包含，状态表显示「群聊」而非「无火花」
 - 发送前只读巡查（worker 健康 + 配置完整性），异常事件通过 webhook 通知
 - 状态存 SQLite，带 generation CAS，防止并发/重复提交
 - FastAPI + 原生 JS 控制台：扫码、火花状态表、手动执行、历史记录
@@ -238,6 +239,7 @@ docker compose run --rm task python main.py --patrol
 - `dispatch.maxAttemptsPerDay`：单个目标每天最大尝试次数。
 - `dispatch.retryGapMinutes`：失败后隔多久才允许再试（默认 20 分钟）。定时器一分钟一轮，设 0 会让重试挤在几分钟内烧完。
 - `workers.douyin.messages`：消息池，文字存字符串、原生表情存 `{"type":"sticker","name":"比心"}`；每个目标每天按天随机挑一条（同一天重试内容不变），目标级 `payload.text`/`payload.sticker` 优先于池子。
+- `payload.group`：true 表示该目标是群聊（保活跃用途），发送时跳过火花回读、放宽标题校验；设置页目标行的「群」勾选框即写这个字段。
 - `patrol.offsetMinutesBeforeWindow`：预留字段，巡查目前每轮都跑。
 - `storage`：只写环境变量名，不写实际密钥。
 

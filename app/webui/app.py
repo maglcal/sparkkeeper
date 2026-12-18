@@ -671,6 +671,7 @@ def _targets_of(config: dict, account_id: str) -> list[dict]:
                 "friend": str(payload.get("friend") or t.get("label") or ""),
                 "text": str(payload.get("text") or ""),
                 "sticker": str(payload.get("sticker") or ""),
+                "group": bool(payload.get("group")),
                 "enabled": bool(t.get("enabled", True)),
             }
         )
@@ -797,6 +798,9 @@ async def save_settings(request: Request, account_id: str):
         if sticker:
             # 填了表情名就按原生表情发（优先于文字），清空输入框即恢复发文字
             payload["sticker"] = sticker
+        if item.get("group"):
+            # 群聊目标：每天发一条保活跃，群不计火花（worker 据此跳过火花回读）
+            payload["group"] = True
         merged[tid] = {
             "id": tid,
             "label": friend,
