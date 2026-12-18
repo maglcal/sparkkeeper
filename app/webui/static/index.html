@@ -167,13 +167,17 @@
 
       <div class="setting-block">
         <div class="block-title"><svg class="bicon"><use href="#i-clock"/></svg>执行时间 <span class="sub">每天一条消息即可点亮火花，无需重复发送</span></div>
-        <div class="row">
+        <div class="row sched-mode">
+          <label class="mode-opt"><input type="radio" name="schedMode" id="modeFixed" checked /> 固定时间</label>
+          <label class="mode-opt"><input type="radio" name="schedMode" id="modeWindow" /> 时间段内随机</label>
+        </div>
+        <div class="row" id="rowFixed">
           <label>每天 <input type="time" id="dailyTime" value="09:00" style="width:120px" /> 自动发送</label>
         </div>
-        <div class="row" style="margin-top:6px">
-          <label>或在 <input type="time" id="windowStart" style="width:110px" /> – <input type="time" id="windowEnd" style="width:110px" /> 内随机选时刻</label>
+        <div class="row" id="rowWindow" hidden>
+          <label>在 <input type="time" id="windowStart" style="width:110px" /> – <input type="time" id="windowEnd" style="width:110px" /> 内随机选一个时刻</label>
         </div>
-        <p class="note">续火花的规则是每天互发一条消息即可保留。到点后自动给每位选中的好友各发一条；当天已发过不会重复，明天同一时间再来。首次启动会立即补发今天的一条。填了时间段就改成：每天在窗口内随机挑一个时刻发送（同一账号当天只抽一次，重启不重抽），降低发送时间的规律性；两个框都留空则按上面的固定时间。支持跨零点（如 22:00–06:00）。</p>
+        <p class="note">续火花的规则是每天互发一条消息即可保留。到点后自动给每位选中的好友各发一条；当天已发过不会重复，明天同一时间再来。首次启动会立即补发今天的一条。选「时间段内随机」时，每天在窗口内随机挑一个时刻发送（同一账号当天只抽一次，重启不重抽），降低发送时间的规律性，支持跨零点（如 22:00–06:00）。两种方式二选一，同一时间只生效一种。</p>
       </div>
 
       <div class="setting-block">

@@ -318,6 +318,9 @@ td.empty,.empty{color:var(--txt3)}
 .target-row .remove:hover{color:var(--danger);border-color:var(--danger)}
 input[type="checkbox"].streak-check{width:15px;height:15px;accent-color:var(--ice);cursor:pointer}
 input[type="checkbox"].notify-event{accent-color:var(--ice);cursor:pointer}
+/* 执行时间模式二选一：固定时间 / 时间段内随机 */
+.sched-mode input[type="radio"]{accent-color:var(--ice);cursor:pointer}
+.sched-mode .mode-opt{cursor:pointer;user-select:none}
 
 /* -------------------------------------------------- 运行日志 */
 .run-log{max-height:70vh;overflow-y:auto;font-size:13px;line-height:1.5;

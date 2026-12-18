@@ -425,6 +425,11 @@ function renderSettings(s) {
   $('#dailyTime').value = sch.dailyTime || '09:00';
   $('#windowStart').value = sch.windowStart || '';
   $('#windowEnd').value = sch.windowEnd || '';
+  // 时间模式二选一：后端只在窗口成对合法时返回窗口值，有窗口即随机模式
+  const winMode = !!(sch.windowStart && sch.windowEnd);
+  $('#modeWindow').checked = winMode;
+  $('#modeFixed').checked = !winMode;
+  applySchedMode();
   $('#saveNote').textContent = '';
 
   // 消息池：后端 pool 缺失（旧接口）时按 defaultText 造一条文字兜底
@@ -472,11 +477,19 @@ function renderPoolEditor() {
 }
 
 function collectSettingsPayload() {
+  // 时间模式二选一：选了随机窗口就必须两个时间都填；固定模式不提交窗口
+  //（后端收到空值即清掉已存窗口，退回单点——UI 与配置始终一致）
+  const winMode = $('#modeWindow').checked;
+  const ws = $('#windowStart').value || '';
+  const we = $('#windowEnd').value || '';
+  if (winMode && (!ws || !we)) {
+    throw new Error('选了「时间段内随机」，请把开始和结束时间都填上，或改回「固定时间」');
+  }
   return {
     enabled: $('#autoEnabled').checked,
     dailyTime: $('#dailyTime').value || '09:00',
-    windowStart: $('#windowStart').value || '',
-    windowEnd: $('#windowEnd').value || '',
+    windowStart: winMode ? ws : '',
+    windowEnd: winMode ? we : '',
     // defaultText 仍随包带给旧逻辑兜底；新逻辑以 messages 池为准
     defaultText: (state.pool.find((m) => m.type === 'text') || {}).value || '',
     messages: state.pool
@@ -494,6 +507,16 @@ function collectSettingsPayload() {
       .filter((t) => t.friend),
   };
 }
+
+// 执行时间模式：固定时间 / 时间段内随机，二选一，一次只显示一组输入
+function applySchedMode() {
+  const winMode = $('#modeWindow').checked;
+  $('#rowFixed').hidden = winMode;
+  $('#rowWindow').hidden = !winMode;
+}
+['#modeFixed', '#modeWindow'].forEach((sel) => {
+  $(sel).addEventListener('change', applySchedMode);
+});
 
 function renderTargetEditor() {
   const box = $('#targetEditor');
