@@ -1,5 +1,5 @@
 appname               = sparkkeeper
-version               = 0.1.5
+version               = 0.1.6
 display_name          = 火花管家
 desc                  = 每天定时替你给指定好友发一条消息，维持抖音连续互动天数（火花）。支持扫码登录（含二次验证）、按昵称定位会话、发送后回读火花状态；每天一个时间点自动发一条，防重复记录、Bark / Webhook 通知与网页控制台。
 platform              = x86
@@ -16,4 +16,4 @@ ctl_stop              = true
 # 只走统一网关 Unix Socket，不监听任何 TCP 端口，端口检查无对象可查，关掉。
 checkport             = false
 disable_authorization_path = false
-changelog             = 执行时间固定/随机单选二选一、内容每天随机一条、群聊目标保活跃（0.1.5 测试包）
+changelog             = 发送时间可选随机区间、内容每天随机一条、群聊目标保活跃（0.1.6）
