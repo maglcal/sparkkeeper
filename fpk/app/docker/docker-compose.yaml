@@ -48,3 +48,12 @@ services:
       - /var/apps/sparkkeeper/shares/sparkkeeper/etc:/app/etc
       - /var/apps/sparkkeeper/shares/sparkkeeper/data:/app/var
     command: sh /app/scripts/serve_all.sh
+    # 复用飞牛系统网络 trim-default：不声明 networks 时 Compose 会自动创建
+    # <项目>_default 网络、额外占用一个网段（2026-12-20 应用市场审核打回原因）。
+    # 本应用不发布任何 TCP 端口、网关走 Unix Socket，只需要出站联网，
+    # 挂系统默认网络完全够用（fnOS 官方应用同款接法）。
+    networks:
+      - trim-default
+networks:
+  trim-default:
+    external: true
