@@ -230,7 +230,16 @@ class Scheduler:
         sent = sum(o.sent for o in outcomes)
         uncertain = sum(o.uncertain for o in outcomes)
         if failed:
-            notify(self.config, "task.failed", f"本轮发送失败 {failed} 个目标")
+            text = f"本轮发送失败 {failed} 个目标"
+            # 登录态类失败必须把原因带上（2026-12-23 盲区）：账号失效当天
+            # 推的只有「失败 9 个目标」，不区分登录态失效/昵称写错/网络问题，
+            # 用户收到通知也不知道该去重新扫码。失败明细（outcome.errors）里
+            # 含「登录」的都是登录态问题：未登录 / 登录态不可用 / 疑似降级。
+            errors = [e for o in outcomes for e in o.errors]
+            login_n = sum(1 for e in errors if "登录" in e)
+            if login_n:
+                text += f"；其中 {login_n} 个是登录态失效，请到控制台重新扫码登录"
+            notify(self.config, "task.failed", text)
         if sent or failed or uncertain:
             notify(
                 self.config,
