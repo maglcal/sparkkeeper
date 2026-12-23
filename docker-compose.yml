@@ -15,6 +15,11 @@ services:
     build: .
     container_name: sparkkeeper
     restart: unless-stopped
+    # root 起步→入口 chown 挂载目录→setpriv 降权，与 fpk 形态同一条红线。
+    # 不能省：docker 自动创建的 ./etc ./var 是 root 属主，而镜像默认 USER
+    # sparkflow(1000)——非 root 启动时入口直接放行跳过 chown，写不进配置
+    # （2026-12-23 CT108 冒烟实测：PermissionError 播种失败、启动即崩）。
+    user: "0:0"
     # 浏览器渲染峰值约 1GB，给 1.5G 硬上限（超限只牺牲当轮任务，不拖死宿主机）
     mem_limit: 1536m
     memswap_limit: 1536m
@@ -23,6 +28,9 @@ services:
     shm_size: 256mb
     environment:
       TZ: ${TZ:-Asia/Shanghai}
+      # 宿主 uid 非 1000 时可覆盖；入口拿它对齐挂载目录属主后再降权
+      TRIM_UID: ${TRIM_UID:-1000}
+      TRIM_GID: ${TRIM_GID:-1000}
       # 必填：独立部署没有默认密码，留空或缺失会导致 Compose 拒绝启动。
       SPARKFLOW_UI_TOKEN: ${SPARKFLOW_UI_TOKEN:?请设置 SPARKFLOW_UI_TOKEN}
       SPARKFLOW_CONFIG_DIR: /app/etc
