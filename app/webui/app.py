@@ -120,17 +120,28 @@ def _run_streak_job(job_id: str, account_id: str) -> None:
                 return
             _job_update(job_id, stage="scroll", detail="已登录，正在滚动抓取全部会话…")
             rows = client.collect_all_conversations(page)
+        # 抓到的会话数偏少/昵称变数字 ID = 登录态疑似降级（2026-12-23 事故），
+        # 在任务结果与运行日志里都标出来，别让用户以为什么都正常。
+        degraded = client.looks_degraded(r["name"] for r in rows)
+        detail = f"读取完成，共 {len(rows)} 个会话"
+        if degraded:
+            detail += "；数量异常偏少，登录态疑似降级，请重新扫码登录"
         _job_update(
             job_id,
             status="done",
             stage="done",
-            detail=f"读取完成，共 {len(rows)} 个会话",
+            detail=detail,
             conversations=[
                 {"name": r["name"], "days": r["streak"].days, "lit": r["streak"].lit}
                 for r in rows
             ],
         )
         log.info("火花抓取完成 job=%s 会话数=%d", job_id, len(rows))
+        if degraded:
+            log.error(
+                "登录态疑似降级：本次只抓到 %d 个会话（判定线 %d），请重新扫码登录",
+                len(rows), client.DEGRADED_CONVERSATION_MIN,
+            )
     except Exception as exc:  # noqa: BLE001
         log.exception("火花抓取失败 job=%s", job_id)
         # 原文只进日志：Playwright 的异常常带本机路径与页面 URL，不该推到浏览器。
@@ -728,6 +739,33 @@ def get_settings(request: Request, account_id: str):
     if not default_text.strip():
         warnings.append("发送内容为空，将以默认值「在」发送")
 
+    # 账号健康可见（2026-12-23 事故后新增）：把最近一次成功抓取的会话数挂到
+    # 设置接口，前端账号区显示「上次抓取：N 个会话」——降级态（N 偏少或
+    # 昵称变数字 ID）标黄并给出重新扫码的告警，不用等发送失败才发现。
+    from core.douyin import client as _client
+
+    streak_health = None
+    with _streak_jobs_lock:
+        done = [
+            j for j in _streak_jobs.values()
+            if j.get("accountId") == account_id
+            and j.get("status") == "done"
+            and j.get("finishedAt")
+        ]
+    if done:
+        last = max(done, key=lambda j: float(j["finishedAt"]))
+        convs = last.get("conversations") or []
+        streak_health = {
+            "count": len(convs),
+            "finishedAt": last["finishedAt"],
+            "degraded": _client.looks_degraded(c.get("name", "") for c in convs),
+        }
+        if streak_health["degraded"]:
+            warnings.append(
+                f"上次火花抓取结果异常（{streak_health['count']} 个会话），"
+                "登录态疑似降级，请重新扫码登录"
+            )
+
     from utils.timeutil import parse_daily_time, window_config
     dh, dm = parse_daily_time(config["dispatch"].get("dailyTime"))
     win = window_config(config["dispatch"])
@@ -749,6 +787,7 @@ def get_settings(request: Request, account_id: str):
         "pool": [e for e in (_pool_entry(m) for m in (msgs or [])) if e],
         "targets": targets,
         "warnings": warnings,
+        "streakHealth": streak_health,
     }
 
 
@@ -1024,9 +1063,9 @@ _LOG_RE = re.compile(
 _LOG_KEEP = (
     ("cron", ("已到每天发送时间",)),
     ("scheduler", ("调度完成", "dispatch.enabled=false")),
-    ("webui", ("设置已保存", "火花抓取完成")),
+    ("webui", ("设置已保存", "火花抓取完成", "登录态疑似降级")),
     ("douyin.session", ("启动浏览器",)),
-    ("douyin.client", ("私信浮层状态", "打开会话", "已发送给", "已回车发送")),
+    ("douyin.client", ("私信浮层状态", "打开会话", "已发送给", "已回车发送", "登录态疑似降级")),
 )
 
 
@@ -1088,6 +1127,9 @@ def _humanize_log(name: str, msg: str) -> str | None:
     if msg.startswith("火花抓取完成"):
         m = re.search(r"会话数=(\d+)", msg)
         return f"🔄 火花状态已刷新，共 {m.group(1)} 个会话" if m else "🔄 火花状态已刷新"
+    if msg.startswith("登录态疑似降级"):
+        # 关键告警：原样透出 + 红色 emoji（前端按 ERROR 级别再上红字）
+        return "🔴 " + msg
     if msg.startswith("启动浏览器"):
         return None  # 启动浏览器是内部动作，用户不关心
     if msg.startswith("私信浮层状态"):

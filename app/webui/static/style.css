@@ -219,6 +219,8 @@ th{color:var(--txt3);font-weight:500;font-size:12px}
 #history .h-day{font-variant-numeric:tabular-nums}
 #history .h-acc,#history .h-tgt{max-width:190px;overflow:hidden;text-overflow:ellipsis}
 #history .h-detail{white-space:normal;min-width:200px;line-height:1.55}
+/* 登录态降级改判的失败原因：标红，别混在普通失败文案里被忽略 */
+#history .h-detail.h-degraded{color:var(--danger)}
 /* min-width:0 必给：卡片是 flex/grid 子项，默认 min-width:auto 会被 nowrap 表格
    撑开，整张表溢出到视口外，左侧「账号」列直接被推出屏幕。 */
 #historyCard{overflow-x:auto;min-width:0}

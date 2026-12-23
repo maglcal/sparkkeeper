@@ -50,6 +50,30 @@ CHAT_URL = "https://www.douyin.com/chat"
 # 轮询后期望 ~9 秒命中返回（比固定两拍还早），真不出才等满 20 秒降级。
 CHAT_POLL_ROUNDS = 10
 
+# 登录态被服务端降级的判定线（2026-12-23 事故取证）：正常账号会话列表 12+ 项，
+# 降级态只回 4 项、昵称变成未解析的 19 位数字 ID。基线 12 / 退化 4 取中间 8：
+# 低于它说明列表明显偏少，按「疑似降级」改判，别再报普通的"找不到昵称"——
+# 那会误导用户去改昵称，而真正要做的动作是重新扫码登录。
+DEGRADED_CONVERSATION_MIN = 8
+# 降级态的第二个信号：服务端不回资料时昵称是纯数字串（抖音号/用户 ID），
+# 正常昵称极少有 10+ 位纯数字的。数量够但名字大面积是数字 ID，同样算降级。
+_DEGRADED_ID_NAME_RE = re.compile(r"^\d{10,}$")
+
+
+def looks_degraded(names) -> bool:
+    """登录态是否疑似被服务端降级。
+
+    两个信号（2026-12-23 取证）：
+      ① 会话数低于 DEGRADED_CONVERSATION_MIN 判定线；
+      ② 昵称大面积变成 10+ 位纯数字 ID（服务端不解析资料时的形态）。
+    只用于「失败后的改判提示」与「抓取健康度」，不影响匹配成功的发送。
+    """
+    names = [n for n in names if n]
+    if len(names) < DEGRADED_CONVERSATION_MIN:
+        return True
+    digits = sum(1 for n in names if _DEGRADED_ID_NAME_RE.match(n.strip()))
+    return digits >= 2 and digits * 2 >= len(names)
+
 IM_ENTRY = '[data-e2e="im-entry"]'
 # 抖音 2026-12 改版（NAS 现场 2026-12-08 取证）：部分 profile 顶栏私信入口的
 # data-e2e="im-entry" 消失（count=0），但 body 文本里顶栏"通知 消息 投稿"
@@ -815,6 +839,16 @@ def find_conversation(page, friend_name: str, *, max_scrolls: int = 15):
             f"昵称「{friend_name}」精确匹配失败，包含它的会话有 {len(fuzzy)} 个（{names}），"
             "为避免发错人不发送；请把好友昵称改成列表里的完整名字"
         )
+    if looks_degraded(seen):
+        # 改判：列表本身就不对（太少/数字 ID），不是昵称写错——
+        # 把真正的动作（重新扫码登录）告诉用户，别让他去改昵称。
+        reason = (
+            f"登录态疑似降级：会话列表只读到 {len(seen)} 项"
+            f"（判定线 {DEGRADED_CONVERSATION_MIN} 项），登录态可能被抖音降级，"
+            "请到 WebUI 账号区重新扫码登录"
+        )
+        log.error("%s", reason)
+        return None, reason
     return None, f"会话列表里找不到昵称完全匹配「{friend_name}」的会话"
 
 

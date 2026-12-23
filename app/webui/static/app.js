@@ -407,7 +407,7 @@ async function loadSettings() {
 
 function renderSettings(s) {
   const a = s.account;
-  $('#accountSummary').innerHTML = [
+  const summary = [
     `<span class="item">当前账号：<b>${escapeHtml(a.label)}</b></span>`,
     `<span class="sep">·</span>`,
     `<span class="item">账号 ID：<b>${escapeHtml(a.id)}</b></span>`,
@@ -415,7 +415,17 @@ function renderSettings(s) {
     `<span class="item">登录状态：<b>${a.loggedIn ? '已登录' : '未登录'}</b></span>`,
     `<span class="sep">·</span>`,
     `<span class="item">自动续火花：<b>${a.enabled ? '已开启' : '已关闭'}</b></span>`,
-  ].join(' ');
+  ];
+  // 账号健康：上次抓取的会话数。降级态（偏少/数字 ID 昵称）标黄警示——
+  // 2026-12-23 事故里降级全程绿灯，用户直到发送全失败才知道，这里补上可见性。
+  const h = s.streakHealth;
+  if (h && typeof h.count === 'number') {
+    summary.push(`<span class="sep">·</span>`);
+    summary.push(h.degraded
+      ? `<span class="item" style="color:var(--warn)">上次抓取：<b>${h.count}</b> 个会话（异常，疑似降级）</span>`
+      : `<span class="item">上次抓取：<b>${h.count}</b> 个会话</span>`);
+  }
+  $('#accountSummary').innerHTML = summary.join(' ');
 
   $('#settingsWarnings').innerHTML = (s.warnings || [])
     .map((w) => `<div>⚠ ${escapeHtml(w)}</div>`).join('');
@@ -1002,7 +1012,8 @@ async function loadHistory() {
           + `<td class="h-day">${escapeHtml(r.day || '')}</td>`
           + `<td class="h-st"><span class="pill ${stCls}">${escapeHtml(stText)}</span></td>`
           + `<td class="h-ev">${escapeHtml(evText)}</td>`
-          + `<td class="h-detail">${escapeHtml(r.detail || '')}</td></tr>`;
+          // 降级改判的失败原因标红，别混在普通失败文案里被忽略
+          + `<td class="h-detail${(r.detail || '').includes('降级') ? ' h-degraded' : ''}">${escapeHtml(r.detail || '')}</td></tr>`;
       })
       .join('') || '<tr><td colspan="6" class="empty">暂无记录</td></tr>';
     updateOverviewToday(rows);

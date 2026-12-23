@@ -63,6 +63,22 @@ class TestHumanizeLog(unittest.TestCase):
         out = _humanize_log("scheduler", raw)
         self.assertIn("跳过 1 个（今天已处理过）", out)
 
+    def test_degraded_warning_is_kept_and_translated(self):
+        """登录态降级是关键告警：两个 logger 的文案都必须进前台并带 🔴。"""
+        cases = [
+            ("douyin.client",
+             "登录态疑似降级：会话列表只读到 4 项（判定线 8 项），登录态可能被抖音降级，"
+             "请到 WebUI 账号区重新扫码登录"),
+            ("webui",
+             "登录态疑似降级：本次只抓到 4 个会话（判定线 8），请重新扫码登录"),
+        ]
+        for name, raw in cases:
+            out = _humanize_log(name, raw)
+            self.assertIsNotNone(out, f"{name}: {raw}")
+            self.assertIn("🔴", out)
+            self.assertIn("降级", out)
+            self.assertIn("重新扫码登录", out)
+
 
 class TestLogsEndpoint(unittest.TestCase):
     def setUp(self):
