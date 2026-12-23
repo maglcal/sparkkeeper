@@ -256,8 +256,7 @@ docker compose run --rm task python main.py --patrol
 
 ## 最近更新
 
-- **0.1.0 首个正式版**：抖音火花托管全链路落地（扫码登录含二次验证、定时发送、回读火花天数、防重复），执行后台化 + 可随时「放弃本轮」+ 超时收尾，跨站防护/账号名清理/密钥文件收紧，依赖 hash 锁定，桌面图标打包校验，关于页署名与赞赏合并一排。发布形态拆分为飞牛插件包 fpk 与纯 Docker compose 两条线。
-- 0.1.0 骨架期：调度骨架、可插拔 worker、状态机/CAS、只读巡查、通知、Web 控制台与容器化部署；飞牛 fpk 打包工程；Bark 通道多通道并行送达。
+各版本更新记录见 [Releases](https://github.com/maglcal/sparkkeeper/releases)（含安装包与 SHA256）。
 
 ---
 
