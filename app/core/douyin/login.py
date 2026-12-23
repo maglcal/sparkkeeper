@@ -143,8 +143,12 @@ class LoginSession:
     verify 是扫码后的二次验证阶段——会话还活着，只是需要人在页面/手机上完成一步。
     """
 
-    def __init__(self, account_id: str):
+    def __init__(self, account_id: str, *, relogin: bool = False):
         self.account_id = account_id
+        # 强制重新登录（2026-12-23 降级事故）：profile 已有登录 cookie 也
+        # 清掉重扫。降级态 cookie 还在但服务端不认，不清的话 _run 开头就
+        # 短路「已有登录态，无需扫码」，恢复入口被自己的登录态检查堵死。
+        self._relogin = relogin
         self.token = uuid.uuid4().hex[:12]
         self.state = "starting"
         self.detail = ""
@@ -1745,8 +1749,15 @@ class LoginSession:
                 client.block_media(page)
 
                 if has_session_cookie(ctx):
-                    self._finish("ok", f"已有登录态，无需扫码（{profile_dir(self.account_id)}）")
-                    return
+                    if self._relogin:
+                        # 强制重新登录：旧 session 可能已被服务端降级
+                        # （cookie 在但会话列表不正常），清掉才有码可扫。
+                        ctx.clear_cookies()
+                        log.info("强制重新登录：已清除旧会话 cookie（profile: %s）",
+                                 profile_dir(self.account_id))
+                    else:
+                        self._finish("ok", f"已有登录态，无需扫码（{profile_dir(self.account_id)}）")
+                        return
 
                 # 直接进登录入口（/chat 未登录自动弹登录框，2026-12-16 探针
                 # 实测 7 秒），不走"先开首页再点消息入口"：首页内容未加载完时
@@ -1948,7 +1959,7 @@ _SESSIONS: dict[str, LoginSession] = {}
 _LOCK = threading.Lock()
 
 
-def start_login(account_id: str, *, force: bool = False) -> LoginSession:
+def start_login(account_id: str, *, force: bool = False, relogin: bool = False) -> LoginSession:
     with _LOCK:
         old = _SESSIONS.get(account_id)
         if old and _active(old) and not force:
@@ -1956,7 +1967,7 @@ def start_login(account_id: str, *, force: bool = False) -> LoginSession:
         if old and _active(old) and force:
             # 用户不想等这轮了：让旧会话尽快收尾，别把账号锁占满 3 分钟
             old.cancel()
-        sess = LoginSession(account_id)
+        sess = LoginSession(account_id, relogin=relogin)
         _SESSIONS[account_id] = sess
     sess.start()
     return sess

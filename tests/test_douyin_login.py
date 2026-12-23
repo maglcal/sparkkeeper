@@ -276,5 +276,95 @@ class TestCancelKillsBrowser(unittest.TestCase):
         self.assertFalse(sess._browser_up)
 
 
+class TestRelogin(unittest.TestCase):
+    """强制重新登录：降级恢复入口（2026-12-23 事故后新增）。
+
+    降级态旧 session cookie 还在但服务端不认（会话列表只剩 4 项），_run
+    开头见 cookie 就短路「已有登录态，无需扫码」——恢复动作被自己的登录态
+    检查堵死，只能删账号重登（连带清掉好友配置）。relogin=True 必须先清
+    cookie 再出码；不带 relogin 的行为保持原样。
+    """
+
+    def _run_with_cookie(self, *, relogin: bool):
+        sess = L.LoginSession("unit-test", relogin=relogin)
+        cleared = []
+
+        class _Ctx:
+            pages = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def clear_cookies(self):
+                cleared.append(True)
+
+            def new_page(self):
+                page = _FakePage()
+
+                def _goto(url, **kw):
+                    page.gotos.append(url)
+                    # 打到真实等码循环前收尾（真实场景这里是等扫码）
+                    sess._cancelled = True
+                    raise RuntimeError("stop-here")
+
+                page.goto = _goto
+                return page
+
+        with patch.object(L, "open_browser", lambda *a, **k: _Ctx()), \
+                patch.object(L, "has_session_cookie", return_value=True), \
+                patch.object(L.client, "block_media", lambda *a, **k: None):
+            sess._run()
+        return sess, cleared
+
+    def test_relogin_clears_cookie_and_continues(self):
+        """relogin=True：已有 cookie 也清掉，继续走登录流程出码。"""
+        sess, cleared = self._run_with_cookie(relogin=True)
+        self.assertEqual(cleared, [True], "必须清除旧会话 cookie")
+        self.assertNotIn("已有登录态", sess.detail, "不许短路「无需扫码」")
+        self.assertNotEqual(sess.state, "ok", "流程应继续（测试里被主动收尾）")
+
+    def test_plain_login_keeps_existing_cookie_shortcircuit(self):
+        """不带 relogin：行为不变——已有登录态直接 ok，不清 cookie。"""
+        sess, cleared = self._run_with_cookie(relogin=False)
+        self.assertEqual(cleared, [], "普通登录不许动已有 cookie")
+        self.assertEqual(sess.state, "ok")
+        self.assertIn("已有登录态，无需扫码", sess.detail)
+
+    def test_start_login_passes_relogin_flag(self):
+        """start_login 必须把 relogin 传进会话（忘传则接口传了也白传）。"""
+        with patch.object(L.LoginSession, "start"), \
+                patch.dict(L._SESSIONS, clear=True):
+            forced = L.start_login("acc-rel", relogin=True)
+            self.assertTrue(forced._relogin)
+            plain = L.start_login("acc-plain")
+            self.assertFalse(plain._relogin)
+
+
+def test_login_endpoint_passes_relogin():
+    """接口层把 relogin/force 透传给 start_login。"""
+    from types import SimpleNamespace
+
+    from webui.app import douyin_login
+
+    seen = {}
+
+    def fake_start(account_id, *, force=False, relogin=False):
+        seen.update(account=account_id, force=force, relogin=relogin)
+        return SimpleNamespace(snapshot=lambda: {"token": "t1", "state": "starting"})
+
+    req = type("_Req", (), {
+        "method": "POST",
+        "headers": {"authorization": "Bearer tk"},
+    })()
+    with patch.dict(os.environ, {"SPARKFLOW_UI_TOKEN": "tk", "SPARKFLOW_GATEWAY_MODE": "0"}), \
+            patch("core.douyin.login.start_login", fake_start):
+        out = douyin_login(req, "acc-x", force=True, relogin=True)
+    assert seen == {"account": "acc-x", "force": True, "relogin": True}
+    assert out["token"] == "t1"
+
+
 if __name__ == "__main__":
     unittest.main()

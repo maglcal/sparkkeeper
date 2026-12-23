@@ -1250,15 +1250,18 @@ def cancel_run(request: Request, job_id: str):
 # ---------------------------------------------------------------- 抖音登录
 
 @app.post("/api/douyin/login/{account_id}")
-def douyin_login(request: Request, account_id: str, force: bool = False):
+def douyin_login(request: Request, account_id: str, force: bool = False, relogin: bool = False):
     """后台起浏览器等扫码，立即返回 token，前端轮询状态。
 
     force=true 会把还没结束的上一轮（含卡在二次验证里的）取消掉重来。
+    relogin=true 强制重新登录：profile 已有登录 cookie 也清掉重扫——
+    登录态被服务端降级（cookie 在但会话列表不正常，2026-12-23 事故）时
+    的恢复入口；不加它，已有 cookie 会短路「已有登录态，无需扫码」出不了码。
     """
     _guard(request)
     from core.douyin.login import start_login
 
-    sess = start_login(account_id, force=force)
+    sess = start_login(account_id, force=force, relogin=relogin)
     return sess.snapshot()
 
 

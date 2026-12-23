@@ -64,3 +64,21 @@ def test_picker_reenables_login_when_accounts_exist():
         "有账号时必须把扫码登录解锁；只在空分支里置灰、非空分支不复位，"
         "会导致新建账号后按钮仍是灰的，只能刷新页面"
     )
+
+
+def test_login_button_confirms_and_sends_relogin():
+    """已有登录态时点扫码必须先确认、带 relogin=true（2026-12-23 降级恢复入口）。
+
+    不带 relogin 的话，后端见旧 cookie 直接回「已有登录态，无需扫码」，
+    二维码根本出不来——恢复动作会被自己的登录态检查堵死。
+    """
+    src = APP_JS.read_text(encoding="utf-8")
+    m = re.search(
+        r"\$\('#login'\)\.addEventListener\('click'.*?openQrModal\(sess\);",
+        src,
+        re.S,
+    )
+    assert m, "找不到扫码登录按钮的点击处理"
+    body = m.group(0)
+    assert "window.confirm" in body, "清旧会话前必须先跟用户确认"
+    assert "relogin=true&force=true" in body, "已登录时必须带 relogin 参数"

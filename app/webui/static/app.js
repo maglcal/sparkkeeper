@@ -232,10 +232,22 @@ $('#account').addEventListener('change', (e) => {
 $('#login').addEventListener('click', async () => {
   if (!state.current) return;
   const btn = $('#login');
+  // 已有登录态时点「扫码登录」= 想换新会话：旧会话可能已被服务端降级
+  // （cookie 在但列表不正常），不带 relogin 后端会直接回「已有登录态，
+  // 无需扫码」，码根本出不来（2026-12-23 事故定案）。先跟用户确认。
+  let relogin = false;
+  if (state.settings && state.settings.account && state.settings.account.loggedIn) {
+    const ok = window.confirm(
+      '当前账号已有登录态。\n重新登录会清除旧会话并需要重新扫码'
+      + '——登录异常（抓不到会话、发送失败）时用它恢复。确定重新登录吗？');
+    if (!ok) return;
+    relogin = true;
+  }
   btn.disabled = true;
   $('#hint').textContent = '正在唤起浏览器…';
   try {
-    const sess = await api(`/api/douyin/login/${encodeURIComponent(state.current)}`, { method: 'POST' });
+    const q = relogin ? '?relogin=true&force=true' : '';
+    const sess = await api(`/api/douyin/login/${encodeURIComponent(state.current)}${q}`, { method: 'POST' });
     openQrModal(sess);
   } catch (e) {
     $('#hint').textContent = '发起登录失败：' + e.message;
