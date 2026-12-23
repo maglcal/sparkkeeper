@@ -16,4 +16,4 @@ ctl_stop              = true
 # 只走统一网关 Unix Socket，不监听任何 TCP 端口，端口检查无对象可查，关掉。
 checkport             = false
 disable_authorization_path = false
-changelog             = 登录态降级可检测可恢复：账号健康可见、支持强制重新扫码登录（好友配置保留）、发送失败通知带登录态原因
+changelog             = 登录态降级可检测可恢复：账号健康可见、支持强制重新扫码登录（好友配置保留）、发送失败通知带登录态原因；升级向导移除无效端口配置
