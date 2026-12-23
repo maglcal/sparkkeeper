@@ -11,7 +11,7 @@
 services:
   sparkkeeper:
     # 公共镜像（与飞牛插件包同源）；想自己构建就保留下面 build: 并 `docker compose build`
-    image: maglcal/sparkkeeper:v0.1.0
+    image: maglcal/sparkkeeper:v0.1.7
     build: .
     container_name: sparkkeeper
     restart: unless-stopped
